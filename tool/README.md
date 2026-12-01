@@ -86,6 +86,21 @@ Show database status:
 stock-sim status
 ```
 
+Initialize or show the default virtual account (initial cash is deposited once):
+
+```powershell
+stock-sim virtual account init
+stock-sim virtual account status
+```
+
+Use `--account-key` to select another account, `--initial-cash` to set its
+initial cash in whole JPY, and `--db` to select the SQLite database:
+
+```powershell
+stock-sim virtual account init --account-key paper-1 --initial-cash 100000
+stock-sim virtual account status --account-key paper-1
+```
+
 You can also run without installing the command:
 
 ```powershell
@@ -114,6 +129,14 @@ Tables:
 - `observations`: normalized source observations, unique by timestamp + symbol + source
 - `candles`: derived OHLCV data, unique by symbol + interval + bucket + source
 - `market_bars`: provider OHLCV bars, including internal `symbol` and original `source_symbol`; unique by symbol + timeframe + UTC bar start + source + price basis
+- `virtual_accounts`: virtual account identity and initial cash
+- `virtual_cash_ledger`: append-only cash movements, including the initial deposit
+- `virtual_orders`: virtual orders, risk outcomes, and active reservations
+- `virtual_symbol_lots`: per-symbol share lot size overrides
+- `virtual_runs`: simulation settings and their configuration hash
+- `virtual_order_bar_snapshots`: complete decision-bar snapshots, one per order
+- `virtual_fills`: execution-bar and fill-value snapshots, at most one per order
+- `virtual_positions`: account/symbol quantity and total cost basis
 
 Raw observations are retained. Candles can be rebuilt at any interval.
 `market_bars` keeps the source OHLCV separate from candles derived from observations.
@@ -138,6 +161,136 @@ Opening a database created by the earlier Phase 1 integration adds
 incomplete. The next yfinance database import applies explicit mappings to known
 legacy symbols; unknown legacy rows are preserved with a NULL `source_symbol`.
 `observations` and `candles` are not migrated or modified.
+
+Virtual account creation and its `INITIAL_DEPOSIT` ledger entry are committed in
+one transaction. A new account defaults to 100,000 JPY. Re-running initialization
+without an amount returns the existing account; an explicitly different initial
+amount is rejected. No repeated deposit is made. Current cash is calculated from
+the ledger, and `connect()` never creates an account or deposits funds. This
+Phase 2-2 adds virtual market-equivalent order acceptance, reservations, and
+cancellation; it does not execute orders or connect to a brokerage.
+
+Buy orders require a positive reference price. The estimated reservation is
+`ceil(quantity * reference_price)` in whole JPY; fees and slippage are not included
+in this phase. The reference price and estimate are stored on the order. The
+order is rejected and recorded if the estimate exceeds available cash. Pending
+buy reservations are summed inside a write transaction before a new order is
+accepted. Execution must revalidate buying power against the eventual execution
+price in a later phase.
+
+The default share lot is 100. Per-symbol overrides can be set with
+`stock-sim virtual symbol-lot set`. In Phase 2-2 there are no positions yet, so
+sell orders are recorded as rejected for insufficient sellable shares. The order
+service has a position-provider seam for later position integration.
+
+An identical request without a client key reuses an existing identical PENDING
+order. `--client-order-key` makes retries idempotent even after an order reaches
+a terminal state; reusing the key for different order details is an error. To
+submit an intentional second identical order, provide a distinct key. Rejections
+are stored with their reason. Only PENDING orders can be cancelled; cancellation
+atomically clears their cash/share reservation. No fill, position, AI, fee, or
+slippage processing is implemented.
+
+The Phase 2-3A schema migration is versioned with SQLite `user_version`. Opening
+a Phase 2-2 database preserves existing order IDs, statuses, reservations,
+client idempotency keys, account and ledger data while rebuilding only
+`virtual_orders` to permit the future `FILLED` and `EXPIRED` terminal states.
+The migration also adds the run/snapshot/fill/position tables and verifies
+foreign keys in a transaction. The existing `observations`, `candles`, and
+`market_bars` tables are not part of this migration.
+
+The version 1 to version 2 migration checks existing order/run, snapshot, and
+fill relationships before rebuilding tables. If any row cannot satisfy the new
+constraints, migration stops with the affected record IDs and rolls back without
+changing or deleting the existing records. In particular, a decision snapshot
+attached to an order with no `run_id` must be resolved before retrying migration;
+the migration will not infer missing run settings.
+
+`virtual_runs` stores strategy/data/calendar identifiers and a canonical JSON
+snapshot of fee, slippage, and tick settings with a SHA-256 configuration hash.
+The settings are immutable after run creation; statuses are `CREATED`, `RUNNING`,
+`COMPLETED`, and `FAILED`. This phase selects no fee, slippage, or tick-size
+defaults.
+`virtual_order_bar_snapshots` accepts only complete decision bars.
+`virtual_fills` records the execution OHLCV and cost fields and has a unique
+order constraint, but this phase does not create fills or update positions.
+Order state constraints permit only `PENDING` to transition to `FILLED`,
+`EXPIRED`, or `CANCELLED`; rejected and other terminal orders remain immutable.
+
+Phase 2-3A adds only schema and validated data models. It does not implement
+simulation runs, order execution/expiry, fee or slippage calculations, or
+position/P&L updates.
+
+Snapshot and fill writes must use the `VirtualOrderBarSnapshot` / `VirtualFill`
+models and `VirtualTradingRecordRepository`. This is the supported application
+write path: it validates Decimal values and stores them as text without a
+SQLite `REAL` conversion, then reconstructs `Decimal` values on reads. Direct
+SQL writes to `virtual_order_bar_snapshots` or `virtual_fills` are not a
+supported application interface; SQL constraints still enforce identity and
+immutability, but do not replace the models' complete numeric validation.
+
+Submit, inspect, cancel, and list orders:
+
+```powershell
+stock-sim virtual order buy --account-key default --symbol 7203 --quantity 100 --reference-price 950 --client-order-key buy-7203-1
+stock-sim virtual order sell --account-key default --symbol 7203 --quantity 100
+stock-sim virtual order show --order-id 1
+stock-sim virtual order cancel --order-id 1
+stock-sim virtual orders --account-key default
+stock-sim virtual symbol-lot set --symbol 7203 --lot-size 100
+stock-sim virtual symbol-lot show --symbol 7203
+```
+
+Each command accepts `--db` to select the SQLite database. Order requests can
+also include `--decision-id` to link a future decision record.
+
+### Phase 2-3B-1 pricing and costs
+
+`stock_simulator.virtual.pricing` provides Decimal-based slippage, execution
+price/tick rounding, whole-yen trade amount, fee, and combined trade calculations.
+Only `price_basis="raw"` is accepted. It is a calculation component only: it
+does not accept or execute orders, write to the database, or update cash and
+positions. No broker fee defaults are provided; zero costs must be selected
+explicitly in `TradingCostSettings`.
+The settings serialize to canonical JSON with decimal values represented as
+strings and expose a SHA-256 hash.
+
+The tick provider implements the JPX TSE cash common-stock table for the
+`TOPIX500` (including TOPIX100 and TOPIX Mid400) and `OTHER_STOCK` categories.
+The caller must supply the category; ETFs, ETNs, and unclassified instruments
+are not inferred as ordinary stocks and are rejected. Buy prices round upward
+and sell prices downward to valid tick multiples, including across price-band
+boundaries. Buy gross amount is rounded up to whole yen, sell gross amount down,
+and fees up, using Decimal arithmetic.
+
+| JPX price band (JPY) | TOPIX500 tick (JPY) | Other-stock tick (JPY) |
+| --- | ---: | ---: |
+| Up to 1,000 | 0.1 | 1 |
+| Over 1,000 through 3,000 | 0.5 | 1 |
+| Over 3,000 through 5,000 | 1 | 5 |
+| Over 5,000 through 10,000 | 1 | 10 |
+| Over 10,000 through 30,000 | 5 | 10 |
+| Over 30,000 through 50,000 | 10 | 50 |
+| Over 50,000 through 100,000 | 10 | 100 |
+| Over 100,000 through 300,000 | 50 | 100 |
+| Over 300,000 through 500,000 | 100 | 500 |
+| Over 500,000 through 1,000,000 | 100 | 1,000 |
+| Over 1,000,000 through 3,000,000 | 500 | 1,000 |
+| Over 3,000,000 through 5,000,000 | 1,000 | 5,000 |
+| Over 5,000,000 through 10,000,000 | 1,000 | 10,000 |
+| Over 10,000,000 through 30,000,000 | 5,000 | 10,000 |
+| Over 30,000,000 through 50,000,000 | 10,000 | 50,000 |
+| Over 50,000,000 | 10,000 | 100,000 |
+
+Source: JPX, [呼値の単位](https://www.jpx.co.jp/equities/trading/domestic/07.html),
+checked 2026-11-28. The implementation identifies this ruleset as
+`JPX_TSE_CASH_STOCKS` version `2026-08-06` and supports dates from 2026-08-06
+through 2027-02-28. JPX's current page does not establish the original
+effective date of the currently displayed table; 2026-08-06 is the published
+source snapshot date used as the earliest verified date, not a claim about the
+rule's original commencement. JPX announces a change to STR-based classification
+from 2027-03-01; that future table is not implemented, and dates outside the
+supported window are rejected.
 
 ## Tests
 
