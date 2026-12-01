@@ -210,16 +210,25 @@ the migration will not infer missing run settings.
 snapshot of fee, slippage, and tick settings with a SHA-256 configuration hash.
 The settings are immutable after run creation; statuses are `CREATED`, `RUNNING`,
 `COMPLETED`, and `FAILED`. This phase selects no fee, slippage, or tick-size
-defaults.
+defaults. `VirtualRunService` creates a separate Run for every invocation,
+starts it with a UTC `started_at_utc`, and records normal completion or failure
+in `completed_at_utc`. Completion is rejected while that Run has pending orders;
+pending orders are never automatically cancelled or filled. Run lifecycle access
+is currently a Python service API, not a CLI command.
+The version 3 to version 4 migration adds `started_at_utc` without rebuilding
+`virtual_runs`. Existing Runs retain their data; their start time remains NULL
+because it cannot be reliably reconstructed. A legacy RUNNING Run without a
+recorded start time cannot be completed by the service, but can be marked FAILED.
 `virtual_order_bar_snapshots` accepts only complete decision bars.
 `virtual_fills` records the execution OHLCV and cost fields and has a unique
 order constraint, but this phase does not create fills or update positions.
 Order state constraints permit only `PENDING` to transition to `FILLED`,
 `EXPIRED`, or `CANCELLED`; rejected and other terminal orders remain immutable.
 
-Phase 2-3A adds only schema and validated data models. It does not implement
-simulation runs, order execution/expiry, fee or slippage calculations, or
-position/P&L updates.
+Phase 2-3A adds the Run-related schema and validated data models. Phase 2-3B-2A
+adds Run lifecycle management only; it does not yet create Run-associated
+orders or Decision Bar Snapshots. Order execution/expiry, fee or slippage
+calculations, and position/P&L updates are also not implemented.
 
 Snapshot and fill writes must use the `VirtualOrderBarSnapshot` / `VirtualFill`
 models and `VirtualTradingRecordRepository`. This is the supported application

@@ -310,7 +310,33 @@ def calculate_run_config_hash(
 
 
 @dataclass(frozen=True)
+class VirtualRunSettings:
+    strategy_version: str
+    source: str
+    timeframe: str
+    price_basis: str
+    calendar_version: str
+    fee_slippage_tick_config_json: str
+
+    def __post_init__(self) -> None:
+        for field_name in (
+            "strategy_version",
+            "source",
+            "price_basis",
+            "calendar_version",
+        ):
+            _text(getattr(self, field_name), field_name)
+        timeframe_duration(self.timeframe)
+        _, canonical_config = _parse_config(self.fee_slippage_tick_config_json)
+        object.__setattr__(
+            self, "fee_slippage_tick_config_json", canonical_config
+        )
+
+
+@dataclass(frozen=True)
 class VirtualRun:
+    """Run settings and lifecycle timestamps; old pre-v4 rows may lack start time."""
+
     run_id: int
     account_id: int
     run_status: VirtualRunStatus
@@ -323,55 +349,66 @@ class VirtualRun:
     config_hash: str
     created_at_utc: datetime
     completed_at_utc: datetime | None = None
+    started_at_utc: datetime | None = None
 
     def __post_init__(self) -> None:
         _positive_id(self.run_id, "run_id")
         _positive_id(self.account_id, "account_id")
-        for field_name in (
-            "strategy_version",
-            "source",
-            "price_basis",
-            "calendar_version",
-        ):
-            _text(getattr(self, field_name), field_name)
-        timeframe_duration(self.timeframe)
         try:
             status = VirtualRunStatus(self.run_status)
         except ValueError as exc:
             raise ValueError("run_status is not supported") from exc
         object.__setattr__(self, "run_status", status)
 
-        _, canonical_config = _parse_config(self.fee_slippage_tick_config_json)
-        object.__setattr__(
-            self, "fee_slippage_tick_config_json", canonical_config
-        )
-        _text(self.config_hash, "config_hash")
-        expected_hash = calculate_run_config_hash(
-            account_id=self.account_id,
+        settings = VirtualRunSettings(
             strategy_version=self.strategy_version,
             source=self.source,
             timeframe=self.timeframe,
             price_basis=self.price_basis,
             calendar_version=self.calendar_version,
-            fee_slippage_tick_config_json=canonical_config,
+            fee_slippage_tick_config_json=self.fee_slippage_tick_config_json,
+        )
+        object.__setattr__(
+            self, "fee_slippage_tick_config_json",
+            settings.fee_slippage_tick_config_json,
+        )
+        _text(self.config_hash, "config_hash")
+        expected_hash = calculate_run_config_hash(
+            account_id=self.account_id,
+            strategy_version=settings.strategy_version,
+            source=settings.source,
+            timeframe=settings.timeframe,
+            price_basis=settings.price_basis,
+            calendar_version=settings.calendar_version,
+            fee_slippage_tick_config_json=settings.fee_slippage_tick_config_json,
         )
         if self.config_hash != expected_hash:
             raise ValueError("config_hash does not match the run settings")
 
         created_at = _utc_datetime(self.created_at_utc, "created_at_utc")
         object.__setattr__(self, "created_at_utc", created_at)
+        if self.started_at_utc is not None:
+            started_at = _utc_datetime(self.started_at_utc, "started_at_utc")
+            if started_at < created_at:
+                raise ValueError("started_at_utc must not precede created_at_utc")
+            object.__setattr__(self, "started_at_utc", started_at)
         if self.completed_at_utc is not None:
             completed_at = _utc_datetime(
                 self.completed_at_utc, "completed_at_utc"
             )
-            if completed_at < created_at:
-                raise ValueError("completed_at_utc must not precede created_at_utc")
+            earliest_completion = self.started_at_utc or created_at
+            if completed_at < earliest_completion:
+                raise ValueError(
+                    "completed_at_utc must not precede the run start"
+                )
             object.__setattr__(self, "completed_at_utc", completed_at)
         if status in (VirtualRunStatus.CREATED, VirtualRunStatus.RUNNING):
             if self.completed_at_utc is not None:
                 raise ValueError("active runs must not have completed_at_utc")
         elif self.completed_at_utc is None:
             raise ValueError("terminal runs require completed_at_utc")
+        if status is VirtualRunStatus.CREATED and self.started_at_utc is not None:
+            raise ValueError("created runs must not have started_at_utc")
 
 
 @dataclass(frozen=True)

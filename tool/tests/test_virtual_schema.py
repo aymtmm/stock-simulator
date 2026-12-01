@@ -455,22 +455,30 @@ def test_running_run_configuration_is_immutable(tmp_path):
         with pytest.raises(sqlite3.IntegrityError, match="immutable"):
             connection.execute(
                 """UPDATE virtual_runs SET run_status = 'RUNNING',
-                   source = 'other' WHERE run_id = ?""",
-                (run_id,),
+                   started_at_utc = ?, source = 'other' WHERE run_id = ?""",
+                ("2024-01-02T00:01:00+00:00", run_id),
             )
         connection.execute(
-            "UPDATE virtual_runs SET run_status = 'RUNNING' WHERE run_id = ?",
-            (run_id,),
+            """UPDATE virtual_runs
+               SET run_status = 'RUNNING', started_at_utc = ?
+               WHERE run_id = ?""",
+            ("2024-01-02T00:01:00+00:00", run_id),
         )
         with pytest.raises(sqlite3.IntegrityError, match="immutable"):
             connection.execute(
                 "UPDATE virtual_runs SET source = 'other' WHERE run_id = ?",
                 (run_id,),
             )
+        with pytest.raises(sqlite3.IntegrityError, match="start time is immutable"):
+            connection.execute(
+                """UPDATE virtual_runs SET started_at_utc = ?
+                   WHERE run_id = ?""",
+                ("2024-01-02T00:01:30+00:00", run_id),
+            )
         connection.execute(
             """UPDATE virtual_runs SET run_status = 'COMPLETED',
                completed_at_utc = ? WHERE run_id = ?""",
-            (TIMESTAMP, run_id),
+            ("2024-01-02T00:02:00+00:00", run_id),
         )
         with pytest.raises(sqlite3.IntegrityError, match="status transition"):
             connection.execute(
@@ -478,5 +486,43 @@ def test_running_run_configuration_is_immutable(tmp_path):
                    completed_at_utc = NULL WHERE run_id = ?""",
                 (run_id,),
             )
+
+        created_run_id = insert_run(connection)
+        with pytest.raises(sqlite3.IntegrityError, match="start time is required"):
+            connection.execute(
+                "UPDATE virtual_runs SET run_status = 'RUNNING' WHERE run_id = ?",
+                (created_run_id,),
+            )
+    finally:
+        connection.close()
+
+
+def test_run_completion_trigger_rejects_pending_orders(tmp_path):
+    connection = connect(tmp_path / "market.sqlite3")
+    try:
+        VirtualAccountRepository(connection).initialize("default")
+        run_id = insert_run(connection)
+        insert_pending_order(connection, run_id)
+        connection.execute(
+            """UPDATE virtual_runs
+               SET run_status = 'RUNNING', started_at_utc = ?
+               WHERE run_id = ?""",
+            ("2024-01-02T00:01:00+00:00", run_id),
+        )
+
+        with pytest.raises(sqlite3.IntegrityError, match="pending orders"):
+            connection.execute(
+                """UPDATE virtual_runs
+                   SET run_status = 'COMPLETED', completed_at_utc = ?
+                   WHERE run_id = ?""",
+                ("2024-01-02T00:02:00+00:00", run_id),
+            )
+
+        assert connection.execute(
+            "SELECT run_status FROM virtual_runs WHERE run_id = ?", (run_id,)
+        ).fetchone()[0] == "RUNNING"
+        assert connection.execute(
+            "SELECT status FROM virtual_orders WHERE run_id = ?", (run_id,)
+        ).fetchone()[0] == "PENDING"
     finally:
         connection.close()

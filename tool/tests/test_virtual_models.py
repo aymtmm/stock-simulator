@@ -88,6 +88,28 @@ def test_virtual_run_rejects_naive_datetime_and_mismatched_hash():
         )
 
 
+def test_virtual_run_validates_and_normalizes_started_at():
+    started = datetime(2024, 1, 2, 9, 1, tzinfo=timezone(timedelta(hours=9)))
+    run = make_run(
+        run_status=VirtualRunStatus.RUNNING,
+        started_at_utc=started,
+    )
+    assert run.started_at_utc == datetime(2024, 1, 2, 0, 1, tzinfo=UTC)
+
+    with pytest.raises(ValueError, match="timezone"):
+        make_run(
+            run_status=VirtualRunStatus.RUNNING,
+            started_at_utc=datetime(2024, 1, 2, 0, 1),
+        )
+    with pytest.raises(ValueError, match="precede"):
+        make_run(
+            run_status=VirtualRunStatus.RUNNING,
+            started_at_utc=datetime(2024, 1, 1, 23, 59, tzinfo=UTC),
+        )
+    with pytest.raises(ValueError, match="created runs"):
+        make_run(started_at_utc=started)
+
+
 def test_decision_snapshot_requires_complete_ohlcv_and_utc_normalizes():
     snapshot = VirtualOrderBarSnapshot(
         order_id=3,

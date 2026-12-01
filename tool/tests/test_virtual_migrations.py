@@ -4,6 +4,7 @@ import pytest
 
 from stock_simulator.db import (
     SCHEMA,
+    _ensure_instrument_classification_schema_v3,
     _migrate_to_virtual_schema_v2,
     _migrate_virtual_schema,
     connect,
@@ -440,7 +441,7 @@ def test_legacy_migration_preserves_order_data_and_rebuilds_constraints(tmp_path
             "2024-01-02T00:03:00+00:00", None,
         ),
         ]
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 4
         assert connection.execute(
             "SELECT amount_yen FROM virtual_cash_ledger WHERE ledger_id = 1"
         ).fetchone()[0] == 100_000
@@ -609,7 +610,7 @@ def test_v1_migration_preserves_data_and_exact_decimal_text(tmp_path):
 
     connection = connect(db_path)
     try:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 4
         assert tuple(connection.execute(
             """SELECT order_id, run_id, account_id, status, reserved_cash_yen,
                       client_order_key
@@ -969,6 +970,31 @@ def create_v2_database(db_path):
     connection.close()
 
 
+def create_v3_database(db_path):
+    create_v2_database(db_path)
+    connection = sqlite3.connect(db_path)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA foreign_keys = ON")
+    connection.execute("BEGIN IMMEDIATE")
+    _ensure_instrument_classification_schema_v3(connection)
+    connection.execute("PRAGMA user_version = 3")
+    connection.commit()
+    connection.close()
+
+
+def insert_v3_run(connection):
+    cursor = connection.execute(
+        """INSERT INTO virtual_runs
+           (account_id, run_status, strategy_version, source, timeframe,
+            price_basis, calendar_version, fee_slippage_tick_config_json,
+            config_hash, created_at_utc, completed_at_utc)
+           VALUES (1, 'CREATED', 'strategy-v1', 'yfinance', '5m', 'raw',
+                   'calendar-v1', '{}', ?, '2024-01-02T00:00:00+00:00', NULL)""",
+        ("a" * 64,),
+    )
+    return cursor.lastrowid
+
+
 def test_v2_migration_adds_instrument_schema_without_changing_existing_data(
     tmp_path,
 ):
@@ -977,7 +1003,11 @@ def test_v2_migration_adds_instrument_schema_without_changing_existing_data(
 
     connection = connect(db_path)
     try:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert "started_at_utc" in {
+            row["name"]
+            for row in connection.execute("PRAGMA table_info(virtual_runs)")
+        }
         assert {
             row["name"]
             for row in connection.execute(
@@ -1069,7 +1099,11 @@ def test_existing_v3_database_adds_supplemental_triggers_without_rebuilding_tabl
     tmp_path,
 ):
     db_path = tmp_path / "existing-v3.sqlite3"
-    connection = connect(db_path)
+    create_v3_database(db_path)
+    connection = sqlite3.connect(db_path)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA foreign_keys = ON")
+    run_id = insert_v3_run(connection)
     connection.execute(
         """INSERT INTO instruments
            (product_type, market_scope, active_from, active_to,
@@ -1108,7 +1142,18 @@ def test_existing_v3_database_adds_supplemental_triggers_without_rebuilding_tabl
 
     migrated = connect(db_path)
     try:
-        assert migrated.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert migrated.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert "started_at_utc" in {
+            row["name"]
+            for row in migrated.execute("PRAGMA table_info(virtual_runs)")
+        }
+        assert tuple(
+            migrated.execute(
+                "SELECT run_status, created_at_utc, started_at_utc "
+                "FROM virtual_runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+        ) == ("CREATED", "2024-01-02T00:00:00+00:00", None)
         assert migrated.execute(
             "SELECT product_type FROM instruments WHERE instrument_id = 1"
         ).fetchone()[0] == "DOMESTIC_COMMON_STOCK"
@@ -1126,7 +1171,61 @@ def test_existing_v3_database_adds_supplemental_triggers_without_rebuilding_tabl
         migrated.close()
 
 
-def test_v3_migration_reads_version_after_lock_and_skips_legacy_upgrade(
+def test_v3_migration_failure_rolls_back_started_at_column_and_data(tmp_path):
+    db_path = tmp_path / "v3-rollback.sqlite3"
+    create_v3_database(db_path)
+    connection = sqlite3.connect(db_path)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA foreign_keys = ON")
+    run_id = insert_v3_run(connection)
+    connection.commit()
+    before_schema = [
+        tuple(row)
+        for row in connection.execute(
+            """SELECT type, name, sql FROM sqlite_master
+               WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"""
+        )
+    ]
+
+    def deny_alter_table(
+        action, _arg1, _arg2, _database_name, _trigger_name
+    ):
+        if action == sqlite3.SQLITE_ALTER_TABLE:
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    connection.set_authorizer(deny_alter_table)
+    try:
+        with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
+            _migrate_virtual_schema(connection)
+    finally:
+        connection.set_authorizer(None)
+
+    try:
+        assert not connection.in_transaction
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert [
+            tuple(row)
+            for row in connection.execute(
+                """SELECT type, name, sql FROM sqlite_master
+                   WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"""
+            )
+        ] == before_schema
+        assert "started_at_utc" not in {
+            row["name"]
+            for row in connection.execute("PRAGMA table_info(virtual_runs)")
+        }
+        assert tuple(
+            connection.execute(
+                "SELECT run_id, run_status FROM virtual_runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+        ) == (run_id, "CREATED")
+    finally:
+        connection.close()
+
+
+def test_v4_migration_reads_version_after_lock_and_skips_legacy_upgrade(
     tmp_path, monkeypatch
 ):
     connection = connect(tmp_path / "v3-concurrent-startup.sqlite3")
@@ -1146,7 +1245,7 @@ def test_v3_migration_reads_version_after_lock_and_skips_legacy_upgrade(
         assert normalized.index("BEGIN IMMEDIATE") < normalized.index(
             "PRAGMA USER_VERSION"
         )
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 4
     finally:
         connection.set_trace_callback(None)
         connection.close()
@@ -1156,12 +1255,12 @@ def test_unsupported_schema_version_is_rejected_after_lock_and_rolled_back(
     tmp_path,
 ):
     connection = connect(tmp_path / "unsupported-version.sqlite3")
-    connection.execute("PRAGMA user_version = 4")
+    connection.execute("PRAGMA user_version = 5")
     connection.commit()
     try:
         with pytest.raises(RuntimeError, match="newer than supported"):
             _migrate_virtual_schema(connection)
         assert not connection.in_transaction
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 5
     finally:
         connection.close()

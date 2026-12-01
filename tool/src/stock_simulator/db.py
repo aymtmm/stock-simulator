@@ -90,7 +90,7 @@ CREATE TABLE IF NOT EXISTS virtual_symbol_lots (
 """
 
 
-_VIRTUAL_SCHEMA_VERSION = 3
+_VIRTUAL_SCHEMA_VERSION = 4
 _LEGACY_ORDER_COLUMNS = (
     "order_id",
     "account_id",
@@ -129,6 +129,9 @@ _FILL_TRIGGER_NAMES = (
 _RUN_TRIGGER_NAMES = (
     "trg_virtual_runs_status_transition",
     "trg_virtual_runs_settings_immutable",
+    "trg_virtual_runs_start_time_required",
+    "trg_virtual_runs_started_at_immutable",
+    "trg_virtual_runs_no_pending_completion",
 )
 
 
@@ -161,6 +164,8 @@ def _migrate_virtual_schema(conn: sqlite3.Connection) -> None:
             _ensure_instrument_classification_schema_v3(conn)
         else:
             _ensure_instrument_classification_schema_v3(conn)
+
+        _ensure_virtual_schema_v4(conn)
 
         if version < _VIRTUAL_SCHEMA_VERSION:
             conn.execute(f"PRAGMA user_version = {_VIRTUAL_SCHEMA_VERSION}")
@@ -197,6 +202,17 @@ def _ensure_virtual_schema_v2(conn: sqlite3.Connection) -> None:
     _create_virtual_run_triggers(conn)
     _create_snapshot_triggers(conn)
     _create_fill_triggers(conn)
+
+
+def _ensure_virtual_schema_v4(conn: sqlite3.Connection) -> None:
+    if not _table_exists(conn, "virtual_runs"):
+        _create_virtual_runs(conn)
+    columns = {
+        row["name"] for row in conn.execute("PRAGMA table_info(virtual_runs)")
+    }
+    if "started_at_utc" not in columns:
+        conn.execute("ALTER TABLE virtual_runs ADD COLUMN started_at_utc TEXT")
+    _create_virtual_run_start_triggers(conn)
 
 
 def _ensure_instrument_classification_schema_v3(
@@ -1290,6 +1306,61 @@ def _create_virtual_run_triggers(conn: sqlite3.Connection) -> None:
         )
         BEGIN
             SELECT RAISE(ABORT, 'invalid virtual run status transition');
+        END
+        """
+    )
+
+
+def _create_virtual_run_start_triggers(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TRIGGER IF NOT EXISTS trg_virtual_runs_start_time_required
+        BEFORE UPDATE OF run_status ON virtual_runs
+        WHEN (
+            OLD.run_status = 'CREATED'
+            AND NEW.run_status = 'RUNNING'
+            AND NEW.started_at_utc IS NULL
+        ) OR (
+            OLD.run_status = 'RUNNING'
+            AND NEW.run_status = 'COMPLETED'
+            AND NEW.started_at_utc IS NULL
+        )
+        BEGIN
+            SELECT RAISE(ABORT, 'virtual run start time is required');
+        END
+        """
+    )
+    conn.execute(
+        """
+        CREATE TRIGGER IF NOT EXISTS trg_virtual_runs_started_at_immutable
+        BEFORE UPDATE OF started_at_utc ON virtual_runs
+        WHEN (
+            OLD.started_at_utc IS NOT NULL
+            AND NEW.started_at_utc IS NOT OLD.started_at_utc
+        ) OR (
+            OLD.started_at_utc IS NULL
+            AND NEW.started_at_utc IS NOT NULL
+            AND NOT (
+                OLD.run_status = 'CREATED'
+                AND NEW.run_status = 'RUNNING'
+            )
+        )
+        BEGIN
+            SELECT RAISE(ABORT, 'virtual run start time is immutable');
+        END
+        """
+    )
+    conn.execute(
+        """
+        CREATE TRIGGER IF NOT EXISTS trg_virtual_runs_no_pending_completion
+        BEFORE UPDATE OF run_status ON virtual_runs
+        WHEN NEW.run_status = 'COMPLETED'
+            AND EXISTS (
+                SELECT 1 FROM virtual_orders
+                WHERE run_id = OLD.run_id AND status = 'PENDING'
+            )
+        BEGIN
+            SELECT RAISE(ABORT, 'virtual run has pending orders');
         END
         """
     )
