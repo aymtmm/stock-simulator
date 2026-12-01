@@ -229,9 +229,17 @@ Order state constraints permit only `PENDING` to transition to `FILLED`,
 `EXPIRED`, or `CANCELLED`; rejected and other terminal orders remain immutable.
 
 Phase 2-3A adds the Run-related schema and validated data models. Phase 2-3B-2A
-adds Run lifecycle management only; it does not yet create Run-associated
-orders or Decision Bar Snapshots. Order execution/expiry, fee or slippage
-calculations, and position/P&L updates are also not implemented.
+adds Run lifecycle management, and Phase 2-3B-2C adds the
+`VirtualOrderService.place_run_order` Python API. It requires a RUNNING Run and
+an explicit UTC Decision Bar start time, looks up only the exact complete raw
+bar configured for that Run, uses its close as the order reference price, and
+stores an immutable `VirtualOrderBarSnapshot` in the same transaction as the
+order and any reservation. Rejected orders retain the Decision Bar snapshot as
+well. A retry with the same client key returns the existing order only when its
+Run, order details, and stored snapshot identity match. Run-associated order
+creation is available through the service API; the existing CLI order commands
+remain Run-less. Order execution/expiry, fee or slippage application, and
+position/P&L updates are not implemented.
 
 Snapshot and fill writes must use the `VirtualOrderBarSnapshot` / `VirtualFill`
 models and `VirtualTradingRecordRepository`. This is the supported application

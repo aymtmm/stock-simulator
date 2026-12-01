@@ -72,6 +72,7 @@ class VirtualOrderRepository:
                WHERE account_id = ? AND symbol = ? AND side = ? AND quantity = ?
                  AND reference_price IS ? AND decision_id IS ?
                  AND status = 'PENDING' AND client_order_key IS NULL
+                 AND run_id IS NULL
                ORDER BY order_id LIMIT 1""",
             (
                 account_id,
@@ -80,6 +81,48 @@ class VirtualOrderRepository:
                 quantity,
                 reference_price,
                 decision_id,
+            ),
+        ).fetchone()
+        return None if row is None else self._to_order(row)
+
+    def get_identical_pending_for_run(
+        self,
+        *,
+        account_id: int,
+        run_id: int,
+        symbol: str,
+        side: str,
+        quantity: int,
+        reference_price: str,
+        decision_id: str | None,
+        source: str,
+        timeframe: str,
+        price_basis: str,
+        bar_start_utc: str,
+    ) -> VirtualOrder | None:
+        row = self._connection.execute(
+            """SELECT o.* FROM virtual_orders AS o
+               JOIN virtual_order_bar_snapshots AS s ON s.order_id = o.order_id
+               WHERE o.account_id = ? AND o.run_id = ? AND o.symbol = ?
+                 AND o.side = ? AND o.quantity = ? AND o.reference_price = ?
+                 AND o.decision_id IS ? AND o.status = 'PENDING'
+                 AND o.client_order_key IS NULL
+                 AND s.symbol = o.symbol AND s.source = ? AND s.timeframe = ?
+                 AND s.price_basis = ? AND s.bar_start_utc = ?
+                 AND s.is_complete = 1
+               ORDER BY o.order_id LIMIT 1""",
+            (
+                account_id,
+                run_id,
+                symbol,
+                side,
+                quantity,
+                reference_price,
+                decision_id,
+                source,
+                timeframe,
+                price_basis,
+                bar_start_utc,
             ),
         ).fetchone()
         return None if row is None else self._to_order(row)
