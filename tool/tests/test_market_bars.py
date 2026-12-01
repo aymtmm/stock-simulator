@@ -40,6 +40,26 @@ def make_bar(**overrides) -> MarketBar:
     return MarketBar(**values)
 
 
+def get_complete_bar(
+    repository: MarketBarRepository,
+    *,
+    symbol: str = "7203",
+    source: str = "yfinance",
+    timeframe: str = "1m",
+    price_basis: str = "raw",
+    bar_start_utc: datetime = datetime(
+        2026, 11, 27, 0, 0, tzinfo=timezone.utc
+    ),
+) -> MarketBar | None:
+    return repository.get_complete_bar(
+        symbol=symbol,
+        source=source,
+        timeframe=timeframe,
+        price_basis=price_basis,
+        bar_start_utc=bar_start_utc,
+    )
+
+
 def test_saves_ohlcv_and_preserves_existing_table_columns(tmp_path):
     conn = connect(tmp_path / "market.sqlite3")
     try:
@@ -312,6 +332,167 @@ def test_timeframe_source_and_price_basis_have_separate_rows(tmp_path):
             ]
         )
         assert conn.execute("SELECT COUNT(*) FROM market_bars").fetchone()[0] == 4
+    finally:
+        conn.close()
+
+
+def test_get_complete_bar_returns_exact_complete_bar(tmp_path):
+    conn = connect(tmp_path / "market.sqlite3")
+    try:
+        repository = MarketBarRepository(conn)
+        repository.upsert_many([make_bar(is_complete=True)])
+
+        result = get_complete_bar(repository)
+
+        assert result is not None
+        assert result.symbol == "7203"
+        assert result.source == "yfinance"
+        assert result.timeframe == "1m"
+        assert result.price_basis == "raw"
+        assert result.bar_start_utc == datetime(
+            2026, 11, 27, 0, 0, tzinfo=timezone.utc
+        )
+        assert result.is_complete is True
+        assert (result.open, result.high, result.low, result.close) == (
+            100.0,
+            105.0,
+            99.0,
+            103.0,
+        )
+    finally:
+        conn.close()
+
+
+def test_get_complete_bar_does_not_return_incomplete_or_missing_bars(tmp_path):
+    conn = connect(tmp_path / "market.sqlite3")
+    try:
+        repository = MarketBarRepository(conn)
+        repository.upsert_many([make_bar(is_complete=False)])
+
+        assert get_complete_bar(repository) is None
+        assert get_complete_bar(
+            repository,
+            bar_start_utc=datetime(2026, 11, 27, 0, 1, tzinfo=timezone.utc),
+        ) is None
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("symbol", "6758"),
+        ("source", "another-provider"),
+        ("timeframe", "5m"),
+        (
+            "bar_start_utc",
+            datetime(2026, 11, 27, 0, 1, tzinfo=timezone.utc),
+        ),
+    ],
+)
+def test_get_complete_bar_requires_exact_key_match(tmp_path, field, value):
+    conn = connect(tmp_path / "market.sqlite3")
+    try:
+        repository = MarketBarRepository(conn)
+        repository.upsert_many([make_bar(is_complete=True)])
+
+        assert get_complete_bar(repository, **{field: value}) is None
+    finally:
+        conn.close()
+
+
+def test_get_complete_bar_does_not_return_adjusted_data(tmp_path):
+    conn = connect(tmp_path / "market.sqlite3")
+    try:
+        repository = MarketBarRepository(conn)
+        repository.upsert_many(
+            [make_bar(price_basis="adjusted", is_complete=True)]
+        )
+
+        assert get_complete_bar(repository) is None
+        with pytest.raises(ValueError, match="price_basis must be 'raw'"):
+            get_complete_bar(repository, price_basis="adjusted")
+    finally:
+        conn.close()
+
+
+def test_get_complete_bar_requires_utc_aware_datetime(tmp_path):
+    conn = connect(tmp_path / "market.sqlite3")
+    try:
+        repository = MarketBarRepository(conn)
+        with pytest.raises(ValueError, match="timezone-aware UTC"):
+            get_complete_bar(
+                repository,
+                bar_start_utc=datetime(2026, 11, 27, 0, 0),
+            )
+        with pytest.raises(ValueError, match="must be in UTC"):
+            get_complete_bar(
+                repository,
+                bar_start_utc=datetime(2026, 11, 27, 9, 0, tzinfo=JST),
+            )
+    finally:
+        conn.close()
+
+
+def test_get_complete_bar_key_is_unique_in_database(tmp_path):
+    conn = connect(tmp_path / "market.sqlite3")
+    try:
+        repository = MarketBarRepository(conn)
+        bar = make_bar(is_complete=True)
+        repository.upsert_many([bar])
+
+        unique_keys = []
+        for index in conn.execute("PRAGMA index_list(market_bars)"):
+            if index["unique"]:
+                unique_keys.append(
+                    {
+                        row["name"]
+                        for row in conn.execute(
+                            f"PRAGMA index_info('{index['name']}')"
+                        )
+                    }
+                )
+        assert {
+            "symbol",
+            "timeframe",
+            "bar_start_utc",
+            "source",
+            "price_basis",
+        } in unique_keys
+
+        with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"):
+            with conn:
+                conn.execute(
+                    """INSERT INTO market_bars
+                       (symbol, source_symbol, timeframe, bar_start_utc, source,
+                        price_basis, open, high, low, close, volume, adjusted_close,
+                        fetched_at_utc, is_complete)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        bar.symbol,
+                        bar.source_symbol,
+                        bar.timeframe,
+                        bar.bar_start_utc.isoformat(),
+                        bar.source,
+                        bar.price_basis,
+                        bar.open,
+                        bar.high,
+                        bar.low,
+                        bar.close,
+                        bar.volume,
+                        bar.adjusted_close,
+                        bar.fetched_at_utc.isoformat(),
+                        int(bar.is_complete),
+                    ),
+                )
+
+        assert get_complete_bar(repository) is not None
+        assert conn.execute(
+            """SELECT COUNT(*) FROM market_bars
+               WHERE symbol = '7203' AND source = 'yfinance' AND timeframe = '1m'
+                 AND price_basis = 'raw'
+                 AND bar_start_utc = '2026-11-27T00:00:00+00:00'"""
+        ).fetchone()[0] == 1
     finally:
         conn.close()
 

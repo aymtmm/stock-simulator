@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import sqlite3
 from typing import Iterable, Sequence
 
-from .market_bars import MarketBar
+from .market_bars import MarketBar, timeframe_duration
 from .symbol_mapping import SymbolMapper
 
 
@@ -121,6 +121,49 @@ class MarketBarRepository:
             (source, timeframe, price_basis, *unique_symbols),
         ).fetchall()
         return [self._to_market_bar(row) for row in rows]
+
+    def get_complete_bar(
+        self,
+        *,
+        symbol: str,
+        source: str,
+        timeframe: str,
+        price_basis: str,
+        bar_start_utc: datetime,
+    ) -> MarketBar | None:
+        """Return the exact complete raw bar, or None when no match exists."""
+        for value, name in ((symbol, "symbol"), (source, "source")):
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{name} must not be empty")
+        timeframe_duration(timeframe)
+        if price_basis != "raw":
+            raise ValueError("price_basis must be 'raw'")
+        if (
+            not isinstance(bar_start_utc, datetime)
+            or bar_start_utc.tzinfo is None
+            or bar_start_utc.utcoffset() is None
+        ):
+            raise ValueError("bar_start_utc must be a timezone-aware UTC datetime")
+        if bar_start_utc.utcoffset() != timedelta(0):
+            raise ValueError("bar_start_utc must be in UTC")
+
+        row = self._connection.execute(
+            """SELECT symbol, source_symbol, source, timeframe, bar_start_utc,
+                      open, high, low, close, volume, adjusted_close,
+                      price_basis, fetched_at_utc, is_complete
+               FROM market_bars
+               WHERE symbol = ? AND source = ? AND timeframe = ?
+                 AND price_basis = ? AND bar_start_utc = ?
+                 AND is_complete = 1 AND source_symbol IS NOT NULL""",
+            (
+                symbol,
+                source,
+                timeframe,
+                price_basis,
+                _timestamp(bar_start_utc),
+            ),
+        ).fetchone()
+        return None if row is None else self._to_market_bar(row)
 
     def migrate_legacy_symbols(self, mapper: SymbolMapper) -> int:
         rows = self._connection.execute(

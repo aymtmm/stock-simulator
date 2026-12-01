@@ -155,6 +155,9 @@ authoritative finality signal, and it does not guarantee that the provider will
 never revise historical values. Newer fetches may correct OHLCV values, while
 completion never regresses. Older fetches cannot overwrite newer prices. Missing
 bars are not deleted.
+`MarketBarRepository.get_complete_bar` returns a bar only when symbol, source,
+timeframe, raw price basis, and UTC bar start all match exactly and the stored
+bar is complete. It returns `None` rather than substituting another bar.
 
 Opening a database created by the earlier Phase 1 integration adds
 `market_bars.source_symbol` and resets its prior time-based completion flags to
