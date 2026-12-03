@@ -124,6 +124,35 @@ still written as before. Database persistence is opt-in via `--save-to-db`.
 
 Default path: `data/database/market.sqlite3`
 
+## Release source artifacts
+
+`ReleaseArtifactStore` saves unmodified source files under
+`data/releases/sha256/<first-two-hex>/<sha256>`. The store uses the source
+content hash as its identifier, so identical files are reused regardless of
+their original filenames. This directory is local-only and excluded from Git.
+
+```python
+from pathlib import Path
+
+from stock_simulator.virtual.release_artifact_store import ReleaseArtifactStore
+
+store = ReleaseArtifactStore(Path("data/releases"))
+artifact = store.import_file(
+    Path("downloaded-release.csv"),
+    expected_sha256=release.file_sha256,
+)
+with store.open_verified(release) as original:
+    first_bytes = original.read(1024)
+```
+
+`import_file` streams into a temporary file, verifies the optional expected
+SHA-256, then creates the content-addressed file without replacing an existing
+path. `open_verified` verifies the stored bytes against the `DataRelease`
+hash before returning a binary stream; callers should close it with a context
+manager. The store does not create or update a `DataRelease`, change its
+completeness status, or parse the file. The default root is relative to the
+current working directory, consistent with the CLI database path.
+
 Tables:
 
 - `observations`: normalized source observations, unique by timestamp + symbol + source

@@ -5,3 +5,4 @@ __pycache__/
 data/database/*.sqlite3
 data/raw/*
 !data/raw/.gitkeep
+data/releases/
