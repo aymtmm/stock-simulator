@@ -174,7 +174,9 @@ def _migrate_virtual_schema(conn: sqlite3.Connection) -> None:
             _ensure_instrument_classification_schema_v3(conn)
 
         _ensure_virtual_schema_v4(conn)
-        _ensure_virtual_schema_v5(conn)
+        _ensure_virtual_schema_v5(
+            conn, recreate_terminal_order_trigger=version < 5
+        )
 
         if version < _VIRTUAL_SCHEMA_VERSION:
             conn.execute(f"PRAGMA user_version = {_VIRTUAL_SCHEMA_VERSION}")
@@ -224,7 +226,11 @@ def _ensure_virtual_schema_v4(conn: sqlite3.Connection) -> None:
     _create_virtual_run_start_triggers(conn)
 
 
-def _ensure_virtual_schema_v5(conn: sqlite3.Connection) -> None:
+def _ensure_virtual_schema_v5(
+    conn: sqlite3.Connection,
+    *,
+    recreate_terminal_order_trigger: bool = True,
+) -> None:
     if _table_exists(conn, "virtual_cash_ledger"):
         ledger_columns = {
             row["name"]
@@ -333,9 +339,10 @@ def _ensure_virtual_schema_v5(conn: sqlite3.Connection) -> None:
         "WHERE fill_id IS NOT NULL"
     )
     _create_cash_ledger_triggers(conn)
-    conn.execute(
-        "DROP TRIGGER IF EXISTS trg_virtual_orders_terminal_immutable"
-    )
+    if recreate_terminal_order_trigger:
+        conn.execute(
+            "DROP TRIGGER IF EXISTS trg_virtual_orders_terminal_immutable"
+        )
     _create_virtual_order_triggers(conn)
     _create_fill_triggers(conn)
 

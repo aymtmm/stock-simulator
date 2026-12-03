@@ -5,6 +5,7 @@ import pytest
 from stock_simulator.db import (
     SCHEMA,
     _ensure_instrument_classification_schema_v3,
+    _ensure_virtual_schema_v4,
     _migrate_to_virtual_schema_v2,
     _migrate_virtual_schema,
     connect,
@@ -1245,9 +1246,95 @@ def test_v4_migration_reads_version_after_lock_and_skips_legacy_upgrade(
         assert normalized.index("BEGIN IMMEDIATE") < normalized.index(
             "PRAGMA USER_VERSION"
         )
+        assert not any(
+            statement.startswith(
+                "DROP TRIGGER IF EXISTS TRG_VIRTUAL_ORDERS_TERMINAL_IMMUTABLE"
+            )
+            for statement in normalized
+        )
         assert connection.execute("PRAGMA user_version").fetchone()[0] == 5
     finally:
         connection.set_trace_callback(None)
+        connection.close()
+
+
+def test_v4_migration_failure_restores_old_trigger_and_schema(
+    tmp_path, monkeypatch
+):
+    db_path = tmp_path / "v4-rollback.sqlite3"
+    create_v3_database(db_path)
+    connection = sqlite3.connect(db_path)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA foreign_keys = ON")
+    connection.execute("BEGIN IMMEDIATE")
+    _ensure_virtual_schema_v4(connection)
+    connection.execute(
+        "DROP TRIGGER IF EXISTS trg_virtual_orders_terminal_immutable"
+    )
+    connection.execute(
+        """
+        CREATE TRIGGER trg_virtual_orders_terminal_immutable
+        BEFORE UPDATE ON virtual_orders
+        WHEN OLD.status != 'PENDING'
+            OR NEW.status NOT IN ('CANCELLED', 'FILLED', 'EXPIRED')
+        BEGIN
+            SELECT RAISE(
+                ABORT,
+                'only PENDING orders may transition to a terminal state'
+            );
+        END
+        """
+    )
+    connection.execute("PRAGMA user_version = 4")
+    connection.commit()
+
+    before_schema = [
+        tuple(row)
+        for row in connection.execute(
+            """SELECT type, name, sql FROM sqlite_master
+               WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"""
+        )
+    ]
+    old_trigger_sql = connection.execute(
+        """SELECT sql FROM sqlite_master
+           WHERE type='trigger'
+             AND name='trg_virtual_orders_terminal_immutable'"""
+    ).fetchone()["sql"]
+
+    def fail_creating_virtual_order_triggers(_connection, **_kwargs):
+        raise RuntimeError("forced v5 trigger creation failure")
+
+    monkeypatch.setattr(
+        "stock_simulator.db._create_virtual_order_triggers",
+        fail_creating_virtual_order_triggers,
+    )
+    try:
+        with pytest.raises(
+            RuntimeError, match="forced v5 trigger creation failure"
+        ):
+            _migrate_virtual_schema(connection)
+
+        assert not connection.in_transaction
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert [
+            tuple(row)
+            for row in connection.execute(
+                """SELECT type, name, sql FROM sqlite_master
+                   WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"""
+            )
+        ] == before_schema
+        assert connection.execute(
+            """SELECT sql FROM sqlite_master
+               WHERE type='trigger'
+                 AND name='trg_virtual_orders_terminal_immutable'"""
+        ).fetchone()["sql"] == old_trigger_sql
+        assert "fill_id" not in {
+            row["name"]
+            for row in connection.execute(
+                "PRAGMA table_info(virtual_cash_ledger)"
+            )
+        }
+    finally:
         connection.close()
 
 
