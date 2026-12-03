@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 import sqlite3
 
@@ -67,7 +67,8 @@ class VirtualTradingRecordRepository:
             "timeframe, price_basis, execution_open, execution_high, "
             "execution_low, execution_close, execution_volume, quantity, "
             "reference_price, execution_price, fee_yen, slippage_amount_yen, "
-            "tick_size, gross_amount_yen, created_at_utc"
+            "tick_size, gross_amount_yen, created_at_utc, tick_rule_id, "
+            "tick_rule_version, stock_class, applicable_on"
         )
         values = (
             fill.order_id,
@@ -93,6 +94,10 @@ class VirtualTradingRecordRepository:
             str(fill.tick_size),
             fill.gross_amount_yen,
             fill.created_at_utc.isoformat(),
+            fill.tick_rule_id,
+            fill.tick_rule_version,
+            fill.stock_class,
+            None if fill.applicable_on is None else fill.applicable_on.isoformat(),
         )
         placeholders = ", ".join("?" for _ in values)
         if fill.fill_id is None:
@@ -151,4 +156,12 @@ class VirtualTradingRecordRepository:
             tick_size=Decimal(row["tick_size"]),
             gross_amount_yen=row["gross_amount_yen"],
             created_at_utc=datetime.fromisoformat(row["created_at_utc"]),
+            tick_rule_id=row["tick_rule_id"],
+            tick_rule_version=row["tick_rule_version"],
+            stock_class=row["stock_class"],
+            applicable_on=(
+                None
+                if row["applicable_on"] is None
+                else date.fromisoformat(row["applicable_on"])
+            ),
         )

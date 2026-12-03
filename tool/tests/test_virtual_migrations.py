@@ -441,7 +441,7 @@ def test_legacy_migration_preserves_order_data_and_rebuilds_constraints(tmp_path
             "2024-01-02T00:03:00+00:00", None,
         ),
         ]
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 5
         assert connection.execute(
             "SELECT amount_yen FROM virtual_cash_ledger WHERE ledger_id = 1"
         ).fetchone()[0] == 100_000
@@ -610,7 +610,7 @@ def test_v1_migration_preserves_data_and_exact_decimal_text(tmp_path):
 
     connection = connect(db_path)
     try:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 5
         assert tuple(connection.execute(
             """SELECT order_id, run_id, account_id, status, reserved_cash_yen,
                       client_order_key
@@ -1003,7 +1003,7 @@ def test_v2_migration_adds_instrument_schema_without_changing_existing_data(
 
     connection = connect(db_path)
     try:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 5
         assert "started_at_utc" in {
             row["name"]
             for row in connection.execute("PRAGMA table_info(virtual_runs)")
@@ -1142,7 +1142,7 @@ def test_existing_v3_database_adds_supplemental_triggers_without_rebuilding_tabl
 
     migrated = connect(db_path)
     try:
-        assert migrated.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert migrated.execute("PRAGMA user_version").fetchone()[0] == 5
         assert "started_at_utc" in {
             row["name"]
             for row in migrated.execute("PRAGMA table_info(virtual_runs)")
@@ -1245,7 +1245,7 @@ def test_v4_migration_reads_version_after_lock_and_skips_legacy_upgrade(
         assert normalized.index("BEGIN IMMEDIATE") < normalized.index(
             "PRAGMA USER_VERSION"
         )
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 5
     finally:
         connection.set_trace_callback(None)
         connection.close()
@@ -1255,12 +1255,12 @@ def test_unsupported_schema_version_is_rejected_after_lock_and_rolled_back(
     tmp_path,
 ):
     connection = connect(tmp_path / "unsupported-version.sqlite3")
-    connection.execute("PRAGMA user_version = 5")
+    connection.execute("PRAGMA user_version = 6")
     connection.commit()
     try:
         with pytest.raises(RuntimeError, match="newer than supported"):
             _migrate_virtual_schema(connection)
         assert not connection.in_transaction
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 6
     finally:
         connection.close()

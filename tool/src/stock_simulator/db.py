@@ -74,6 +74,7 @@ CREATE TABLE IF NOT EXISTS virtual_cash_ledger (
     amount_yen INTEGER NOT NULL CHECK(amount_yen != 0),
     idempotency_key TEXT NOT NULL,
     created_at_utc TEXT NOT NULL,
+    fill_id INTEGER REFERENCES virtual_fills(fill_id) ON DELETE RESTRICT,
     UNIQUE(account_id, idempotency_key),
     CHECK(entry_type != 'INITIAL_DEPOSIT' OR amount_yen > 0)
 );
@@ -90,7 +91,7 @@ CREATE TABLE IF NOT EXISTS virtual_symbol_lots (
 """
 
 
-_VIRTUAL_SCHEMA_VERSION = 4
+_VIRTUAL_SCHEMA_VERSION = 5
 _LEGACY_ORDER_COLUMNS = (
     "order_id",
     "account_id",
@@ -125,6 +126,7 @@ _SNAPSHOT_TRIGGER_NAMES = (
 _FILL_TRIGGER_NAMES = (
     "trg_virtual_fills_no_update",
     "trg_virtual_fills_no_delete",
+    "trg_virtual_fills_tick_replay_fields",
 )
 _RUN_TRIGGER_NAMES = (
     "trg_virtual_runs_status_transition",
@@ -132,6 +134,12 @@ _RUN_TRIGGER_NAMES = (
     "trg_virtual_runs_start_time_required",
     "trg_virtual_runs_started_at_immutable",
     "trg_virtual_runs_no_pending_completion",
+)
+_LEDGER_TRIGGER_NAMES = (
+    "trg_virtual_cash_ledger_buy_fill",
+    "trg_virtual_cash_ledger_initial_deposit",
+    "trg_virtual_cash_ledger_no_update",
+    "trg_virtual_cash_ledger_no_delete",
 )
 
 
@@ -166,6 +174,7 @@ def _migrate_virtual_schema(conn: sqlite3.Connection) -> None:
             _ensure_instrument_classification_schema_v3(conn)
 
         _ensure_virtual_schema_v4(conn)
+        _ensure_virtual_schema_v5(conn)
 
         if version < _VIRTUAL_SCHEMA_VERSION:
             conn.execute(f"PRAGMA user_version = {_VIRTUAL_SCHEMA_VERSION}")
@@ -213,6 +222,119 @@ def _ensure_virtual_schema_v4(conn: sqlite3.Connection) -> None:
     if "started_at_utc" not in columns:
         conn.execute("ALTER TABLE virtual_runs ADD COLUMN started_at_utc TEXT")
     _create_virtual_run_start_triggers(conn)
+
+
+def _ensure_virtual_schema_v5(conn: sqlite3.Connection) -> None:
+    if _table_exists(conn, "virtual_cash_ledger"):
+        ledger_columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(virtual_cash_ledger)")
+        }
+        if "fill_id" not in ledger_columns:
+            conn.execute(
+                "ALTER TABLE virtual_cash_ledger "
+                "ADD COLUMN fill_id INTEGER "
+                "REFERENCES virtual_fills(fill_id) ON DELETE RESTRICT"
+            )
+
+    if _table_exists(conn, "virtual_fills"):
+        fill_columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(virtual_fills)")
+        }
+        if "tick_rule_id" not in fill_columns:
+            conn.execute(
+                "ALTER TABLE virtual_fills ADD COLUMN tick_rule_id TEXT"
+            )
+        if "tick_rule_version" not in fill_columns:
+            conn.execute(
+                "ALTER TABLE virtual_fills ADD COLUMN tick_rule_version TEXT"
+            )
+        if "stock_class" not in fill_columns:
+            conn.execute(
+                "ALTER TABLE virtual_fills ADD COLUMN stock_class TEXT"
+            )
+        if "applicable_on" not in fill_columns:
+            conn.execute(
+                "ALTER TABLE virtual_fills ADD COLUMN applicable_on TEXT"
+            )
+
+    invalid_buy_fill = conn.execute(
+        """SELECT ledger_id FROM virtual_cash_ledger
+           WHERE entry_type = 'BUY_FILL'
+             AND (fill_id IS NULL
+                  OR amount_yen >= 0
+                  )"""
+    ).fetchall()
+    if invalid_buy_fill:
+        ids = ", ".join(str(row["ledger_id"]) for row in invalid_buy_fill)
+        raise sqlite3.IntegrityError(
+            "Invalid existing BUY_FILL ledger records: " + ids
+        )
+
+    if _table_exists(conn, "virtual_fills"):
+        invalid_fill_ledgers = conn.execute(
+            """SELECT l.ledger_id
+               FROM virtual_cash_ledger AS l
+               JOIN virtual_fills AS f ON f.fill_id = l.fill_id
+               WHERE l.entry_type = 'BUY_FILL'
+                 AND l.account_id != f.account_id"""
+        ).fetchall()
+        if invalid_fill_ledgers:
+            ids = ", ".join(str(row["ledger_id"]) for row in invalid_fill_ledgers)
+            raise sqlite3.IntegrityError(
+                "BUY_FILL ledger/account does not match fill: " + ids
+            )
+
+    duplicate_fill_ledgers = conn.execute(
+        """SELECT fill_id, COUNT(*) AS count
+           FROM virtual_cash_ledger
+           WHERE fill_id IS NOT NULL
+           GROUP BY fill_id
+           HAVING COUNT(*) > 1"""
+    ).fetchall()
+    if duplicate_fill_ledgers:
+        ids = ", ".join(str(row["fill_id"]) for row in duplicate_fill_ledgers)
+        raise sqlite3.IntegrityError(
+            "Duplicate virtual_cash_ledger fill references: " + ids
+        )
+
+    invalid_rejected = conn.execute(
+        """SELECT order_id FROM virtual_orders
+           WHERE status = 'REJECTED'
+             AND (
+                 rejection_reason IS NULL
+                 OR length(trim(rejection_reason)) = 0
+                 OR reserved_cash_yen != 0
+                 OR reserved_quantity != 0
+             )"""
+    ).fetchall()
+    if invalid_rejected:
+        ids = ", ".join(str(row["order_id"]) for row in invalid_rejected)
+        raise sqlite3.IntegrityError(
+            "Invalid existing REJECTED orders: " + ids
+        )
+
+    invalid_filled = conn.execute(
+        """SELECT order_id FROM virtual_orders
+           WHERE status = 'FILLED'
+             AND (reserved_cash_yen != 0 OR reserved_quantity != 0)"""
+    ).fetchall()
+    if invalid_filled:
+        ids = ", ".join(str(row["order_id"]) for row in invalid_filled)
+        raise sqlite3.IntegrityError(
+            "Invalid existing FILLED reservations: " + ids
+        )
+
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS "
+        "idx_virtual_cash_ledger_fill_id "
+        "ON virtual_cash_ledger(fill_id) "
+        "WHERE fill_id IS NOT NULL"
+    )
+    _create_cash_ledger_triggers(conn)
+    _create_virtual_order_triggers(conn)
+    _create_fill_triggers(conn)
 
 
 def _ensure_instrument_classification_schema_v3(
@@ -1146,6 +1268,10 @@ def _create_phase_23_tables(conn: sqlite3.Connection) -> None:
             tick_size TEXT NOT NULL CHECK(length(trim(tick_size)) > 0),
             gross_amount_yen INTEGER NOT NULL CHECK(gross_amount_yen > 0),
             created_at_utc TEXT NOT NULL,
+            tick_rule_id TEXT,
+            tick_rule_version TEXT,
+            stock_class TEXT,
+            applicable_on TEXT,
             FOREIGN KEY(order_id, run_id, symbol, quantity, account_id)
                 REFERENCES virtual_orders(
                     order_id, run_id, symbol, quantity, account_id
@@ -1229,7 +1355,7 @@ def _create_virtual_order_triggers(conn: sqlite3.Connection) -> None:
         CREATE TRIGGER IF NOT EXISTS trg_virtual_orders_terminal_immutable
         BEFORE UPDATE ON virtual_orders
         WHEN OLD.status != 'PENDING'
-            OR NEW.status NOT IN ('CANCELLED', 'FILLED', 'EXPIRED')
+            OR NEW.status NOT IN ('REJECTED', 'CANCELLED', 'FILLED', 'EXPIRED')
             OR NEW.order_id IS NOT OLD.order_id
             OR NEW.run_id IS NOT OLD.run_id
             OR NEW.account_id IS NOT OLD.account_id
@@ -1240,19 +1366,38 @@ def _create_virtual_order_triggers(conn: sqlite3.Connection) -> None:
             OR NEW.lot_size IS NOT OLD.lot_size
             OR NEW.reference_price IS NOT OLD.reference_price
             OR NEW.estimated_cash_yen IS NOT OLD.estimated_cash_yen
-            OR NEW.reserved_cash_yen != 0
-            OR NEW.reserved_quantity != 0
-            OR NEW.rejection_reason IS NOT OLD.rejection_reason
             OR NEW.decision_id IS NOT OLD.decision_id
             OR NEW.client_order_key IS NOT OLD.client_order_key
             OR NEW.created_at_utc IS NOT OLD.created_at_utc
             OR (
+                NEW.status = 'REJECTED'
+                AND (
+                    OLD.rejection_reason IS NOT NULL
+                    OR NEW.rejection_reason IS NULL
+                    OR length(trim(NEW.rejection_reason)) = 0
+                    OR NEW.reserved_cash_yen != 0
+                    OR NEW.reserved_quantity != 0
+                    OR NEW.cancelled_at_utc IS NOT NULL
+                )
+            )
+            OR (
                 NEW.status = 'CANCELLED'
-                AND (NEW.cancelled_at_utc IS NULL OR OLD.cancelled_at_utc IS NOT NULL)
+                AND (
+                    NEW.rejection_reason IS NOT OLD.rejection_reason
+                    OR NEW.reserved_cash_yen != 0
+                    OR NEW.reserved_quantity != 0
+                    OR NEW.cancelled_at_utc IS NULL
+                    OR OLD.cancelled_at_utc IS NOT NULL
+                )
             )
             OR (
                 NEW.status IN ('FILLED', 'EXPIRED')
-                AND NEW.cancelled_at_utc IS NOT OLD.cancelled_at_utc
+                AND (
+                    NEW.rejection_reason IS NOT OLD.rejection_reason
+                    OR NEW.reserved_cash_yen != 0
+                    OR NEW.reserved_quantity != 0
+                    OR NEW.cancelled_at_utc IS NOT OLD.cancelled_at_utc
+                )
             )
         BEGIN
             SELECT RAISE(ABORT, 'only PENDING orders may transition to a terminal state');
@@ -1411,6 +1556,66 @@ def _create_snapshot_triggers(conn: sqlite3.Connection) -> None:
     )
 
 
+def _create_cash_ledger_triggers(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TRIGGER IF NOT EXISTS trg_virtual_cash_ledger_buy_fill
+        BEFORE INSERT ON virtual_cash_ledger
+        WHEN NEW.entry_type = 'BUY_FILL'
+        BEGIN
+            SELECT RAISE(
+                ABORT,
+                'BUY_FILL requires a fill reference and negative combined amount'
+            )
+            WHERE NEW.fill_id IS NULL
+               OR NEW.amount_yen >= 0
+               OR NOT EXISTS (
+                   SELECT 1 FROM virtual_fills AS f
+                   WHERE f.fill_id = NEW.fill_id
+                     AND f.account_id = NEW.account_id
+               );
+        END
+        """
+    )
+    conn.execute(
+        """
+        CREATE TRIGGER IF NOT EXISTS trg_virtual_cash_ledger_initial_deposit
+        BEFORE INSERT ON virtual_cash_ledger
+        WHEN NEW.entry_type = 'INITIAL_DEPOSIT' AND NEW.fill_id IS NOT NULL
+        BEGIN
+            SELECT RAISE(
+                ABORT,
+                'INITIAL_DEPOSIT cannot reference a fill'
+            );
+        END
+        """
+    )
+    conn.execute(
+        """
+        CREATE TRIGGER IF NOT EXISTS trg_virtual_cash_ledger_no_update
+        BEFORE UPDATE ON virtual_cash_ledger
+        BEGIN
+            SELECT RAISE(
+                ABORT,
+                'virtual cash ledger entries are immutable'
+            );
+        END
+        """
+    )
+    conn.execute(
+        """
+        CREATE TRIGGER IF NOT EXISTS trg_virtual_cash_ledger_no_delete
+        BEFORE DELETE ON virtual_cash_ledger
+        BEGIN
+            SELECT RAISE(
+                ABORT,
+                'virtual cash ledger entries cannot be deleted'
+            );
+        END
+        """
+    )
+
+
 def _create_fill_triggers(conn: sqlite3.Connection) -> None:
     conn.execute(
         """
@@ -1418,6 +1623,28 @@ def _create_fill_triggers(conn: sqlite3.Connection) -> None:
         BEFORE UPDATE ON virtual_fills
         BEGIN
             SELECT RAISE(ABORT, 'virtual fills are immutable');
+        END
+        """
+    )
+    conn.execute(
+        """
+        CREATE TRIGGER IF NOT EXISTS trg_virtual_fills_tick_replay_fields
+        BEFORE INSERT ON virtual_fills
+        WHEN (
+            (NEW.tick_rule_id IS NOT NULL
+                AND length(trim(NEW.tick_rule_id)) = 0)
+            OR (NEW.tick_rule_version IS NOT NULL
+                AND length(trim(NEW.tick_rule_version)) = 0)
+            OR (NEW.stock_class IS NOT NULL
+                AND NEW.stock_class NOT IN ('TOPIX500', 'OTHER_STOCK'))
+            OR (NEW.applicable_on IS NOT NULL
+                AND length(trim(NEW.applicable_on)) = 0)
+        )
+        BEGIN
+            SELECT RAISE(
+                ABORT,
+                'fill tick replay fields are invalid'
+            );
         END
         """
     )
@@ -1467,6 +1694,7 @@ def _migrate_to_virtual_schema_v2(
         "virtual_orders",
         "virtual_order_bar_snapshots",
         "virtual_fills",
+        "virtual_cash_ledger",
         "sqlite_sequence",
     }
     rebuild_targets = {

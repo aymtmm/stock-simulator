@@ -477,6 +477,10 @@ class VirtualFill:
     tick_size: Decimal | int | float | str
     gross_amount_yen: int
     created_at_utc: datetime
+    tick_rule_id: str | None = None
+    tick_rule_version: str | None = None
+    stock_class: str | None = None
+    applicable_on: date | str | None = None
     fill_id: int | None = None
 
     def __post_init__(self) -> None:
@@ -533,6 +537,16 @@ class VirtualFill:
         for field_name in ("fee_yen", "slippage_amount_yen"):
             _nonnegative_integer(getattr(self, field_name), field_name)
         _positive_integer(self.gross_amount_yen, "gross_amount_yen")
+        _optional_text(self.tick_rule_id, "tick_rule_id")
+        _optional_text(self.tick_rule_version, "tick_rule_version")
+        if self.stock_class is not None:
+            if self.stock_class not in ("TOPIX500", "OTHER_STOCK"):
+                raise ValueError("stock_class must be TOPIX500 or OTHER_STOCK")
+        object.__setattr__(
+            self,
+            "applicable_on",
+            _optional_date(self.applicable_on, "applicable_on"),
+        )
 
 
 @dataclass(frozen=True)

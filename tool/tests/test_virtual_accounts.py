@@ -148,6 +148,37 @@ def test_ledger_failure_rolls_back_account_creation(tmp_path):
         conn.close()
 
 
+def test_ledger_update_and_delete_are_rejected(tmp_path):
+    conn = connect(tmp_path / "market.sqlite3")
+    try:
+        account, _ = VirtualAccountRepository(conn).initialize()
+        ledger_id = conn.execute(
+            "SELECT ledger_id FROM virtual_cash_ledger "
+            "WHERE account_id=? AND entry_type='INITIAL_DEPOSIT'",
+            (account.account_id,),
+        ).fetchone()["ledger_id"]
+
+        with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+            conn.execute(
+                "UPDATE virtual_cash_ledger SET amount_yen=1 "
+                "WHERE ledger_id=?",
+                (ledger_id,),
+            )
+        with pytest.raises(sqlite3.IntegrityError, match="cannot be deleted"):
+            conn.execute(
+                "DELETE FROM virtual_cash_ledger WHERE ledger_id=?",
+                (ledger_id,),
+            )
+
+        assert conn.execute(
+            "SELECT amount_yen FROM virtual_cash_ledger "
+            "WHERE ledger_id=?",
+            (ledger_id,),
+        ).fetchone()["amount_yen"] == 100_000
+    finally:
+        conn.close()
+
+
 def test_account_initialization_preserves_existing_market_data_tables(tmp_path):
     conn = connect(tmp_path / "market.sqlite3")
     try:

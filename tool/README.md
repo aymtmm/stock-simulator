@@ -138,6 +138,14 @@ Tables:
 - `virtual_fills`: execution-bar and fill-value snapshots, at most one per order
 - `virtual_positions`: account/symbol quantity and total cost basis
 
+The virtual schema is version 5. `virtual_cash_ledger.fill_id` uniquely links
+an optional `BUY_FILL` entry to exactly one Fill; initial deposits and all
+other ledger entries have no Fill reference. Ledger entries are immutable:
+updates and deletes are rejected by triggers. Existing Fills retain NULL tick
+replay metadata. New Fills can store `tick_rule_id`, `tick_rule_version`,
+`stock_class`, and `applicable_on`; repository reads and writes these values
+without inferring missing legacy metadata.
+
 Raw observations are retained. Candles can be rebuilt at any interval.
 `market_bars` keeps the source OHLCV separate from candles derived from observations.
 Its `adjusted_close` is stored separately; `open`, `high`, `low`, and `close` remain

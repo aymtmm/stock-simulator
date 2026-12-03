@@ -447,6 +447,154 @@ def test_legacy_order_without_run_cannot_be_filled(tmp_path):
         connection.close()
 
 
+def test_pending_order_can_transition_to_rejected_and_reservations_must_be_zero(
+    tmp_path,
+):
+    connection = connect(tmp_path / "market.sqlite3")
+    try:
+        VirtualAccountRepository(connection).initialize("default")
+        run_id = insert_run(connection)
+        order_id = insert_pending_order(connection, run_id)
+
+        connection.execute(
+            """UPDATE virtual_orders
+               SET status='REJECTED', rejection_reason='insufficient buying power',
+                   reserved_cash_yen=0, reserved_quantity=0
+               WHERE order_id=?""",
+            (order_id,),
+        )
+        assert connection.execute(
+            "SELECT status FROM virtual_orders WHERE order_id=?",
+            (order_id,),
+        ).fetchone()["status"] == "REJECTED"
+
+        rejected_id = connection.execute(
+            """INSERT INTO virtual_orders
+               (run_id, account_id, symbol, side, order_type, quantity, lot_size,
+                status, reference_price, estimated_cash_yen, reserved_cash_yen,
+                reserved_quantity, rejection_reason, created_at_utc)
+               VALUES (?, 1, '6758', 'BUY', 'MARKET', 100, 100, 'PENDING',
+                       '100', 10000, 10000, 0, NULL, ?)""",
+            (run_id, TIMESTAMP),
+        ).lastrowid
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute(
+                """UPDATE virtual_orders
+                   SET status='REJECTED', rejection_reason='',
+                       reserved_cash_yen=0, reserved_quantity=0
+                   WHERE order_id=?""",
+                (rejected_id,),
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute(
+                """UPDATE virtual_orders
+                   SET status='REJECTED',
+                       rejection_reason='insufficient buying power',
+                       reserved_cash_yen=1, reserved_quantity=0
+                   WHERE order_id=?""",
+                (rejected_id,),
+            )
+    finally:
+        connection.close()
+
+
+def test_buy_fill_ledger_relation_is_unique_and_must_match_fill(tmp_path):
+    connection = connect(tmp_path / "market.sqlite3")
+    try:
+        account, _ = VirtualAccountRepository(connection).initialize("default")
+        run_id = insert_run(connection)
+        order_id = insert_pending_order(connection, run_id)
+        connection.execute(
+            "UPDATE virtual_orders SET status='FILLED', reserved_cash_yen=0 "
+            "WHERE order_id=?",
+            (order_id,),
+        )
+        fill_id = connection.execute(
+            """INSERT INTO virtual_fills
+               (order_id, run_id, account_id, symbol, execution_bar_start_utc,
+                execution_bar_fetched_at_utc, execution_bar_is_complete, source,
+                timeframe, price_basis, execution_open, execution_high,
+                execution_low, execution_close, execution_volume, quantity,
+                reference_price, execution_price, fee_yen, slippage_amount_yen,
+                tick_size, gross_amount_yen, created_at_utc,
+                tick_rule_id, tick_rule_version, stock_class, applicable_on)
+               VALUES (?, ?, 1, '7203', ?, ?, 1, 'yfinance', '1m', 'raw',
+                       '100', '102', '99', '101', '1000', 100,
+                       '100', '100.1', 10, 1, '0.1', 10010, ?,
+                       'JPX_TSE_CASH_STOCKS', '2026-08-06',
+                       'TOPIX500', '2026-11-27')""",
+            (order_id, run_id, TIMESTAMP, TIMESTAMP, TIMESTAMP),
+        ).lastrowid
+
+        connection.execute(
+            """INSERT INTO virtual_cash_ledger
+               (account_id, entry_type, amount_yen, idempotency_key,
+                created_at_utc, fill_id)
+               VALUES (?, 'BUY_FILL', ?, 'buy-fill-1', ?, ?)""",
+            (account.account_id, -10_020, TIMESTAMP, fill_id),
+        )
+
+        with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"):
+            connection.execute(
+                """INSERT INTO virtual_cash_ledger
+                   (account_id, entry_type, amount_yen, idempotency_key,
+                    created_at_utc, fill_id)
+                   VALUES (?, 'BUY_FILL', ?, 'buy-fill-2', ?, ?)""",
+                (account.account_id, -10_020, TIMESTAMP, fill_id),
+            )
+        with pytest.raises(sqlite3.IntegrityError, match="BUY_FILL"):
+            connection.execute(
+                """INSERT INTO virtual_cash_ledger
+                   (account_id, entry_type, amount_yen, idempotency_key,
+                    created_at_utc, fill_id)
+                   VALUES (?, 'BUY_FILL', ?, 'buy-fill-invalid', ?, NULL)""",
+                (account.account_id, -10_020, TIMESTAMP),
+            )
+        with pytest.raises(sqlite3.IntegrityError, match="BUY_FILL"):
+            connection.execute(
+                """INSERT INTO virtual_cash_ledger
+                   (account_id, entry_type, amount_yen, idempotency_key,
+                    created_at_utc, fill_id)
+                   VALUES (?, 'BUY_FILL', ?, 'buy-fill-missing', ?, 999999)""",
+                (account.account_id, -10_020, TIMESTAMP),
+            )
+    finally:
+        connection.close()
+
+
+def test_fill_tick_replay_fields_are_validated(tmp_path):
+    connection = connect(tmp_path / "market.sqlite3")
+    try:
+        VirtualAccountRepository(connection).initialize("default")
+        run_id = insert_run(connection)
+        order_id = insert_pending_order(connection, run_id)
+        connection.execute(
+            "UPDATE virtual_orders SET status='FILLED', reserved_cash_yen=0 "
+            "WHERE order_id=?",
+            (order_id,),
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="tick replay fields"):
+            connection.execute(
+                """INSERT INTO virtual_fills
+                   (order_id, run_id, account_id, symbol,
+                    execution_bar_start_utc, execution_bar_fetched_at_utc,
+                    execution_bar_is_complete, source, timeframe, price_basis,
+                    execution_open, execution_high, execution_low,
+                    execution_close, execution_volume, quantity,
+                    reference_price, execution_price, fee_yen,
+                    slippage_amount_yen, tick_size, gross_amount_yen,
+                    created_at_utc, tick_rule_id, tick_rule_version,
+                    stock_class, applicable_on)
+                   VALUES (?, ?, 1, '7203', ?, ?, 1, 'yfinance', '1m', 'raw',
+                           '100', '102', '99', '101', '1000', 100,
+                           '100', '100.1', 10, 1, '0.1', 10010, ?,
+                           '', '2026-08-06', 'TOPIX500', '2026-11-27')""",
+                (order_id, run_id, TIMESTAMP, TIMESTAMP, TIMESTAMP),
+            )
+    finally:
+        connection.close()
+
+
 def test_running_run_configuration_is_immutable(tmp_path):
     connection = connect(tmp_path / "market.sqlite3")
     try:

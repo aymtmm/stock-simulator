@@ -173,8 +173,14 @@ def test_fill_validates_price_volume_and_cost_fields():
         tick_size="0.1",
         gross_amount_yen=10010,
         created_at_utc=CREATED_AT,
+        tick_rule_id="JPX_TSE_CASH_STOCKS",
+        tick_rule_version="2026-08-06",
+        stock_class="TOPIX500",
+        applicable_on="2026-11-27",
     )
     assert fill.execution_price == Decimal("100.1")
+    assert fill.stock_class == "TOPIX500"
+    assert fill.applicable_on.isoformat() == "2026-11-27"
 
     with pytest.raises(ValueError, match="execution_volume"):
         VirtualFill(
