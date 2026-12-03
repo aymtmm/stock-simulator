@@ -670,6 +670,48 @@ class DataRelease:
 
 
 @dataclass(frozen=True)
+class MembershipEntry:
+    exchange: str
+    symbol: str
+    source_locator: str
+
+    def __post_init__(self) -> None:
+        _text(self.exchange, "exchange")
+        _text(self.symbol, "symbol")
+        _text(self.source_locator, "source_locator")
+
+
+@dataclass(frozen=True)
+class MembershipLoadResult:
+    release_id: int
+    file_sha256: str
+    dataset_kind: DataReleaseDatasetKind | str
+    provider_id: str
+    provider_version: str
+    entries: tuple[MembershipEntry, ...]
+
+    def __post_init__(self) -> None:
+        _positive_id(self.release_id, "release_id")
+        _sha256(self.file_sha256, "file_sha256")
+        object.__setattr__(
+            self,
+            "dataset_kind",
+            _enum_value(
+                self.dataset_kind, DataReleaseDatasetKind, "dataset_kind"
+            ),
+        )
+        _text(self.provider_id, "provider_id")
+        _text(self.provider_version, "provider_version")
+        try:
+            entries = tuple(self.entries)
+        except TypeError as exc:
+            raise ValueError("entries must be iterable") from exc
+        if any(not isinstance(entry, MembershipEntry) for entry in entries):
+            raise ValueError("entries must contain only MembershipEntry values")
+        object.__setattr__(self, "entries", entries)
+
+
+@dataclass(frozen=True)
 class InstrumentCreate:
     product_type: InstrumentProductType | str
     market_scope: str
