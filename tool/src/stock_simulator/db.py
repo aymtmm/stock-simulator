@@ -333,6 +333,9 @@ def _ensure_virtual_schema_v5(conn: sqlite3.Connection) -> None:
         "WHERE fill_id IS NOT NULL"
     )
     _create_cash_ledger_triggers(conn)
+    conn.execute(
+        "DROP TRIGGER IF EXISTS trg_virtual_orders_terminal_immutable"
+    )
     _create_virtual_order_triggers(conn)
     _create_fill_triggers(conn)
 

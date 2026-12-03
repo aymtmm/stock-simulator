@@ -1251,6 +1251,180 @@ def test_v4_migration_reads_version_after_lock_and_skips_legacy_upgrade(
         connection.close()
 
 
+def test_v4_migration_recreates_terminal_trigger_for_rejected_transition(
+    tmp_path,
+):
+    db_path = tmp_path / "v4-terminal-trigger.sqlite3"
+    connection = connect(db_path)
+    try:
+        connection.execute(
+            "DROP TRIGGER IF EXISTS trg_virtual_orders_terminal_immutable"
+        )
+        connection.execute(
+            """
+            CREATE TRIGGER trg_virtual_orders_terminal_immutable
+            BEFORE UPDATE ON virtual_orders
+            WHEN OLD.status != 'PENDING'
+                OR NEW.status NOT IN ('CANCELLED', 'FILLED', 'EXPIRED')
+            BEGIN
+                SELECT RAISE(
+                    ABORT,
+                    'only PENDING orders may transition to a terminal state'
+                );
+            END
+            """
+        )
+        connection.execute("PRAGMA user_version = 4")
+        connection.commit()
+    finally:
+        connection.close()
+
+    connection = connect(db_path)
+    try:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 5
+
+        trigger_sql = connection.execute(
+            """SELECT sql FROM sqlite_master
+               WHERE type='trigger'
+                 AND name='trg_virtual_orders_terminal_immutable'"""
+        ).fetchone()["sql"].upper()
+        assert "NEW.STATUS = 'REJECTED'" in trigger_sql
+        assert "NEW.REJECTION_REASON" in trigger_sql
+        assert "NEW.RESERVED_CASH_YEN != 0" in trigger_sql
+        assert "NEW.RESERVED_QUANTITY != 0" in trigger_sql
+
+        account = connection.execute(
+            """INSERT INTO virtual_accounts
+               (account_key, initial_cash_yen, created_at_utc)
+               VALUES ('default', 100000, '2024-01-02T00:00:00+00:00')"""
+        ).lastrowid
+        connection.execute(
+            """INSERT INTO virtual_cash_ledger
+               (account_id, entry_type, amount_yen, idempotency_key,
+                created_at_utc)
+               VALUES (?, 'INITIAL_DEPOSIT', 100000, 'initial-deposit',
+                       '2024-01-02T00:00:00+00:00')""",
+            (account,),
+        )
+        order_id = connection.execute(
+            """INSERT INTO virtual_orders
+               (account_id, symbol, side, order_type, quantity, lot_size,
+                status, reference_price, estimated_cash_yen,
+                reserved_cash_yen, reserved_quantity, created_at_utc)
+               VALUES (?, '7203', 'BUY', 'MARKET', 100, 100, 'PENDING',
+                       '100', 10000, 10000, 0,
+                       '2024-01-02T00:00:00+00:00')""",
+            (account,),
+        ).lastrowid
+
+        connection.execute(
+            """UPDATE virtual_orders
+               SET status='REJECTED', rejection_reason='insufficient buying power',
+                   reserved_cash_yen=0, reserved_quantity=0
+               WHERE order_id=?""",
+            (order_id,),
+        )
+        assert connection.execute(
+            "SELECT status FROM virtual_orders WHERE order_id=?",
+            (order_id,),
+        ).fetchone()["status"] == "REJECTED"
+
+        for reason, reserved_cash, reserved_quantity in (
+            ("", 0, 0),
+            ("insufficient buying power", 1, 0),
+            ("insufficient buying power", 0, 1),
+        ):
+            retry_id = connection.execute(
+                """INSERT INTO virtual_orders
+                   (account_id, symbol, side, order_type, quantity, lot_size,
+                    status, reference_price, estimated_cash_yen,
+                    reserved_cash_yen, reserved_quantity, created_at_utc)
+                   VALUES (?, '6758', 'BUY', 'MARKET', 100, 100, 'PENDING',
+                           '100', 10000, 10000, 0,
+                           '2024-01-02T00:00:00+00:00')""",
+                (account,),
+            ).lastrowid
+            with pytest.raises(sqlite3.IntegrityError):
+                connection.execute(
+                    """UPDATE virtual_orders
+                       SET status='REJECTED', rejection_reason=?,
+                           reserved_cash_yen=?, reserved_quantity=?
+                       WHERE order_id=?""",
+                    (reason, reserved_cash, reserved_quantity, retry_id),
+                )
+
+        filled_id = connection.execute(
+            """INSERT INTO virtual_orders
+               (account_id, symbol, side, order_type, quantity, lot_size,
+                status, reference_price, estimated_cash_yen,
+                reserved_cash_yen, reserved_quantity, created_at_utc)
+               VALUES (?, '9984', 'BUY', 'MARKET', 100, 100, 'PENDING',
+                       '100', 10000, 10000, 0,
+                       '2024-01-02T00:00:00+00:00')""",
+            (account,),
+        ).lastrowid
+        connection.execute(
+            """UPDATE virtual_orders
+               SET status='FILLED', reserved_cash_yen=0,
+                   reserved_quantity=0
+               WHERE order_id=?""",
+            (filled_id,),
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute(
+                "UPDATE virtual_orders SET reserved_cash_yen=1 "
+                "WHERE order_id=?",
+                (filled_id,),
+            )
+
+        cancelled_id = connection.execute(
+            """INSERT INTO virtual_orders
+               (account_id, symbol, side, order_type, quantity, lot_size,
+                status, reference_price, estimated_cash_yen,
+                reserved_cash_yen, reserved_quantity, created_at_utc)
+               VALUES (?, '9984', 'BUY', 'MARKET', 100, 100, 'PENDING',
+                       '100', 10000, 10000, 0,
+                       '2024-01-02T00:00:00+00:00')""",
+            (account,),
+        ).lastrowid
+        connection.execute(
+            """UPDATE virtual_orders
+               SET status='CANCELLED',
+                   reserved_cash_yen=0, reserved_quantity=0,
+                   cancelled_at_utc='2024-01-02T00:01:00+00:00'
+               WHERE order_id=?""",
+            (cancelled_id,),
+        )
+        assert connection.execute(
+            "SELECT status FROM virtual_orders WHERE order_id=?",
+            (cancelled_id,),
+        ).fetchone()["status"] == "CANCELLED"
+
+        expired_id = connection.execute(
+            """INSERT INTO virtual_orders
+               (account_id, symbol, side, order_type, quantity, lot_size,
+                status, reference_price, estimated_cash_yen,
+                reserved_cash_yen, reserved_quantity, created_at_utc)
+               VALUES (?, '9984', 'BUY', 'MARKET', 100, 100, 'PENDING',
+                       '100', 10000, 10000, 0,
+                       '2024-01-02T00:00:00+00:00')""",
+            (account,),
+        ).lastrowid
+        connection.execute(
+            """UPDATE virtual_orders
+               SET status='EXPIRED',
+                   reserved_cash_yen=0, reserved_quantity=0
+               WHERE order_id=?""",
+            (expired_id,),
+        )
+        assert connection.execute(
+            "SELECT status FROM virtual_orders WHERE order_id=?",
+            (expired_id,),
+        ).fetchone()["status"] == "EXPIRED"
+    finally:
+        connection.close()
+
+
 def test_unsupported_schema_version_is_rejected_after_lock_and_rolled_back(
     tmp_path,
 ):
