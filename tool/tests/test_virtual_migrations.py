@@ -2,10 +2,12 @@ import sqlite3
 
 import pytest
 
+import stock_simulator.db as db_module
 from stock_simulator.db import (
     SCHEMA,
     _ensure_instrument_classification_schema_v3,
     _ensure_virtual_schema_v4,
+    _ensure_virtual_schema_v5,
     _migrate_to_virtual_schema_v2,
     _migrate_virtual_schema,
     connect,
@@ -442,7 +444,7 @@ def test_legacy_migration_preserves_order_data_and_rebuilds_constraints(tmp_path
             "2024-01-02T00:03:00+00:00", None,
         ),
         ]
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 6
         assert connection.execute(
             "SELECT amount_yen FROM virtual_cash_ledger WHERE ledger_id = 1"
         ).fetchone()[0] == 100_000
@@ -611,7 +613,7 @@ def test_v1_migration_preserves_data_and_exact_decimal_text(tmp_path):
 
     connection = connect(db_path)
     try:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 6
         assert tuple(connection.execute(
             """SELECT order_id, run_id, account_id, status, reserved_cash_yen,
                       client_order_key
@@ -983,6 +985,38 @@ def create_v3_database(db_path):
     connection.close()
 
 
+def create_v5_database(db_path):
+    create_v3_database(db_path)
+    connection = sqlite3.connect(db_path)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA foreign_keys = ON")
+    connection.execute("BEGIN IMMEDIATE")
+    _ensure_virtual_schema_v4(connection)
+    _ensure_virtual_schema_v5(
+        connection, recreate_terminal_order_trigger=False
+    )
+    connection.execute("PRAGMA user_version = 5")
+    connection.commit()
+    connection.close()
+
+
+def insert_v5_data_release(connection):
+    cursor = connection.execute(
+        """INSERT INTO data_releases
+           (source, document_id, official_url, retrieved_at_utc,
+            file_sha256, dataset_kind, market_scope, product_scope,
+            release_kind, completeness_status)
+           VALUES (
+               'JPX', 'release-v5', 'https://example.test/release',
+               '2026-12-03T00:00:00+00:00', ?, 'COMMON_STOCK_UNIVERSE',
+               'TSE_ALL_MARKETS', 'DOMESTIC_COMMON_STOCK',
+               'COMPLETE_SNAPSHOT', 'UNVERIFIED'
+           )""",
+        ("a" * 64,),
+    )
+    return cursor.lastrowid
+
+
 def insert_v3_run(connection):
     cursor = connection.execute(
         """INSERT INTO virtual_runs
@@ -1004,7 +1038,7 @@ def test_v2_migration_adds_instrument_schema_without_changing_existing_data(
 
     connection = connect(db_path)
     try:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 6
         assert "started_at_utc" in {
             row["name"]
             for row in connection.execute("PRAGMA table_info(virtual_runs)")
@@ -1143,7 +1177,7 @@ def test_existing_v3_database_adds_supplemental_triggers_without_rebuilding_tabl
 
     migrated = connect(db_path)
     try:
-        assert migrated.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert migrated.execute("PRAGMA user_version").fetchone()[0] == 6
         assert "started_at_utc" in {
             row["name"]
             for row in migrated.execute("PRAGMA table_info(virtual_runs)")
@@ -1252,7 +1286,7 @@ def test_v4_migration_reads_version_after_lock_and_skips_legacy_upgrade(
             )
             for statement in normalized
         )
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 6
     finally:
         connection.set_trace_callback(None)
         connection.close()
@@ -1368,7 +1402,7 @@ def test_v4_migration_recreates_terminal_trigger_for_rejected_transition(
 
     connection = connect(db_path)
     try:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 6
 
         trigger_sql = connection.execute(
             """SELECT sql FROM sqlite_master
@@ -1516,12 +1550,125 @@ def test_unsupported_schema_version_is_rejected_after_lock_and_rolled_back(
     tmp_path,
 ):
     connection = connect(tmp_path / "unsupported-version.sqlite3")
-    connection.execute("PRAGMA user_version = 6")
+    connection.execute("PRAGMA user_version = 7")
     connection.commit()
     try:
         with pytest.raises(RuntimeError, match="newer than supported"):
             _migrate_virtual_schema(connection)
         assert not connection.in_transaction
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 7
+    finally:
+        connection.close()
+
+
+def test_v5_migration_adds_release_format_fields_without_changing_release_data(
+    tmp_path,
+):
+    db_path = tmp_path / "v5-release-format.sqlite3"
+    create_v5_database(db_path)
+    connection = sqlite3.connect(db_path)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA foreign_keys = ON")
+    release_id = insert_v5_data_release(connection)
+    connection.commit()
+    before_release = tuple(
+        connection.execute(
+            """SELECT source, document_id, file_sha256, dataset_kind,
+                      market_scope, product_scope
+               FROM data_releases WHERE release_id = ?""",
+            (release_id,),
+        ).fetchone()
+    )
+    before_indexes = {
+        row["name"]
+        for row in connection.execute("PRAGMA index_list(data_releases)")
+    }
+
+    try:
+        _migrate_virtual_schema(connection)
+
         assert connection.execute("PRAGMA user_version").fetchone()[0] == 6
+        columns = {
+            row["name"]
+            for row in connection.execute("PRAGMA table_info(data_releases)")
+        }
+        assert {"format_id", "format_version"} <= columns
+        release = connection.execute(
+            """SELECT source, document_id, file_sha256, dataset_kind,
+                      market_scope, product_scope, format_id, format_version
+               FROM data_releases WHERE release_id = ?""",
+            (release_id,),
+        ).fetchone()
+        assert tuple(release[:6]) == before_release
+        assert tuple(release[6:]) == (None, None)
+        assert before_indexes <= {
+            row["name"]
+            for row in connection.execute("PRAGMA index_list(data_releases)")
+        }
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert not connection.in_transaction
+    finally:
+        connection.close()
+
+
+def test_v5_format_migration_failure_rolls_back_columns_triggers_and_data(
+    tmp_path, monkeypatch
+):
+    db_path = tmp_path / "v5-release-format-rollback.sqlite3"
+    create_v5_database(db_path)
+    connection = sqlite3.connect(db_path)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA foreign_keys = ON")
+    release_id = insert_v5_data_release(connection)
+    connection.commit()
+    before_schema = [
+        tuple(row)
+        for row in connection.execute(
+            """SELECT type, name, sql FROM sqlite_master
+               WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"""
+        )
+    ]
+
+    original_migration = db_module._ensure_data_release_format_schema_v6
+
+    def fail_after_schema_changes(conn):
+        original_migration(conn)
+        raise RuntimeError("forced v6 migration failure")
+
+    monkeypatch.setattr(
+        db_module,
+        "_ensure_data_release_format_schema_v6",
+        fail_after_schema_changes,
+    )
+    try:
+        with pytest.raises(RuntimeError, match="forced v6"):
+            _migrate_virtual_schema(connection)
+
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert not connection.in_transaction
+        assert [
+            tuple(row)
+            for row in connection.execute(
+                """SELECT type, name, sql FROM sqlite_master
+                   WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"""
+            )
+        ] == before_schema
+        columns = {
+            row["name"]
+            for row in connection.execute("PRAGMA table_info(data_releases)")
+        }
+        assert "format_id" not in columns
+        assert "format_version" not in columns
+        assert tuple(
+            connection.execute(
+                "SELECT source, document_id, file_sha256 "
+                "FROM data_releases WHERE release_id = ?",
+                (release_id,),
+            ).fetchone()
+        ) == (
+            "JPX",
+            "release-v5",
+            "a" * 64,
+        )
     finally:
         connection.close()

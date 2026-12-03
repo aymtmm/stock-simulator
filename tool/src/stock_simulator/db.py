@@ -91,7 +91,7 @@ CREATE TABLE IF NOT EXISTS virtual_symbol_lots (
 """
 
 
-_VIRTUAL_SCHEMA_VERSION = 5
+_VIRTUAL_SCHEMA_VERSION = 6
 _LEGACY_ORDER_COLUMNS = (
     "order_id",
     "account_id",
@@ -177,6 +177,8 @@ def _migrate_virtual_schema(conn: sqlite3.Connection) -> None:
         _ensure_virtual_schema_v5(
             conn, recreate_terminal_order_trigger=version < 5
         )
+        if version < 6:
+            _ensure_data_release_format_schema_v6(conn)
 
         if version < _VIRTUAL_SCHEMA_VERSION:
             conn.execute(f"PRAGMA user_version = {_VIRTUAL_SCHEMA_VERSION}")
@@ -595,6 +597,163 @@ def _date_column_is_valid_sql(column: str) -> str:
         f"AND substr({column}, 1, 4) BETWEEN '0001' AND '9999' "
         f"AND substr({column}, 6, 2) BETWEEN '01' AND '12' "
         f"AND substr({column}, 9, 2) BETWEEN '01' AND '31'))"
+    )
+
+
+def _ensure_data_release_format_schema_v6(
+    conn: sqlite3.Connection,
+) -> None:
+    columns = {
+        row["name"] for row in conn.execute("PRAGMA table_info(data_releases)")
+    }
+    if "format_id" not in columns:
+        conn.execute(
+            """ALTER TABLE data_releases
+               ADD COLUMN format_id TEXT
+               CHECK(
+                   format_id IS NULL
+                   OR length(
+                       trim(
+                           format_id,
+                           char(9) || char(10) || char(11) || char(12)
+                           || char(13) || ' '
+                       )
+                   ) > 0
+               )"""
+        )
+    if "format_version" not in columns:
+        conn.execute(
+            """ALTER TABLE data_releases
+               ADD COLUMN format_version TEXT
+               CHECK(
+                   format_version IS NULL
+                   OR length(
+                       trim(
+                           format_version,
+                           char(9) || char(10) || char(11) || char(12)
+                           || char(13) || ' '
+                       )
+                   ) > 0
+               )"""
+        )
+
+    invalid_format = conn.execute(
+        """SELECT release_id
+           FROM data_releases
+           WHERE (format_id IS NULL) != (format_version IS NULL)
+              OR (
+                  format_id IS NOT NULL
+                  AND length(
+                      trim(
+                          format_id,
+                          char(9) || char(10) || char(11) || char(12)
+                          || char(13) || ' '
+                      )
+                  ) = 0
+              )
+              OR (
+                  format_version IS NOT NULL
+                  AND length(
+                      trim(
+                          format_version,
+                          char(9) || char(10) || char(11) || char(12)
+                          || char(13) || ' '
+                      )
+                  ) = 0
+              )
+           LIMIT 1"""
+    ).fetchone()
+    if invalid_format is not None:
+        raise sqlite3.IntegrityError(
+            "Existing data release has invalid format identification"
+        )
+
+    conn.execute(
+        """
+        CREATE TRIGGER IF NOT EXISTS trg_data_releases_format_pair_insert
+        BEFORE INSERT ON data_releases
+        WHEN (NEW.format_id IS NULL) != (NEW.format_version IS NULL)
+          OR (
+              NEW.format_id IS NOT NULL
+              AND length(
+                  trim(
+                      NEW.format_id,
+                      char(9) || char(10) || char(11) || char(12)
+                      || char(13) || ' '
+                  )
+              ) = 0
+          )
+          OR (
+              NEW.format_version IS NOT NULL
+              AND length(
+                  trim(
+                      NEW.format_version,
+                      char(9) || char(10) || char(11) || char(12)
+                      || char(13) || ' '
+                  )
+              ) = 0
+          )
+        BEGIN
+            SELECT RAISE(
+                ABORT,
+                'format_id and format_version must both be null or non-empty'
+            );
+        END
+        """
+    )
+    conn.execute(
+        """
+        CREATE TRIGGER IF NOT EXISTS trg_data_releases_format_pair_update
+        BEFORE UPDATE OF format_id, format_version ON data_releases
+        WHEN (NEW.format_id IS NULL) != (NEW.format_version IS NULL)
+          OR (
+              NEW.format_id IS NOT NULL
+              AND length(
+                  trim(
+                      NEW.format_id,
+                      char(9) || char(10) || char(11) || char(12)
+                      || char(13) || ' '
+                  )
+              ) = 0
+          )
+          OR (
+              NEW.format_version IS NOT NULL
+              AND length(
+                  trim(
+                      NEW.format_version,
+                      char(9) || char(10) || char(11) || char(12)
+                      || char(13) || ' '
+                  )
+              ) = 0
+          )
+        BEGIN
+            SELECT RAISE(
+                ABORT,
+                'format_id and format_version must both be null or non-empty'
+            );
+        END
+        """
+    )
+    conn.execute(
+        """
+        CREATE TRIGGER IF NOT EXISTS trg_data_releases_format_sha_consistency
+        BEFORE INSERT ON data_releases
+        WHEN EXISTS (
+            SELECT 1
+            FROM data_releases AS existing
+            WHERE existing.file_sha256 = NEW.file_sha256
+              AND (
+                  existing.format_id IS NOT NEW.format_id
+                  OR existing.format_version IS NOT NEW.format_version
+              )
+        )
+        BEGIN
+            SELECT RAISE(
+                ABORT,
+                'file_sha256 already has different format identification'
+            );
+        END
+        """
     )
 
 

@@ -181,7 +181,7 @@ def connection(tmp_path):
 
 
 def test_empty_database_initializes_all_v3_instrument_tables(connection):
-    assert connection.execute("PRAGMA user_version").fetchone()[0] == 5
+    assert connection.execute("PRAGMA user_version").fetchone()[0] == 6
     tables = {
         row["name"]
         for row in connection.execute(
@@ -220,7 +220,7 @@ def test_reinitializing_v4_preserves_new_schema_objects(tmp_path):
                    WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"""
             )
         ]
-        assert second.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert second.execute("PRAGMA user_version").fetchone()[0] == 6
         assert after == before
     finally:
         second.close()

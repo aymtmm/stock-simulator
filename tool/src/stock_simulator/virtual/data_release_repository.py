@@ -9,6 +9,10 @@ from .models import (
 )
 
 
+class DataReleaseFormatConflictError(ValueError):
+    pass
+
+
 class DataReleaseRepository:
     def __init__(self, connection: sqlite3.Connection):
         self._connection = connection
@@ -38,6 +42,8 @@ class DataReleaseRepository:
         expected_record_count: int | None = None,
         base_release_id: int | None = None,
         supersedes_release_id: int | None = None,
+        format_id: str | None = None,
+        format_version: str | None = None,
     ) -> DataRelease:
         # Validate and normalize all values before issuing SQL.
         validation_id = 1
@@ -67,43 +73,56 @@ class DataReleaseRepository:
             expected_record_count=expected_record_count,
             base_release_id=base_release_id,
             supersedes_release_id=supersedes_release_id,
+            format_id=format_id,
+            format_version=format_version,
         )
 
-        cursor = self._connection.execute(
-            """INSERT INTO data_releases
-               (source, document_id, version, official_url, published_on,
-                effective_from, effective_to, snapshot_as_of, coverage_from,
-                coverage_to, retrieved_at_utc, file_sha256, dataset_kind,
-                market_scope, product_scope, release_kind,
-                completeness_status, verification_method, record_count,
-                expected_record_count, base_release_id, supersedes_release_id)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                       ?, ?, ?, ?)""",
-            (
-                candidate.source,
-                candidate.document_id,
-                candidate.version,
-                candidate.official_url,
-                self._date_to_text(candidate.published_on),
-                self._date_to_text(candidate.effective_from),
-                self._date_to_text(candidate.effective_to),
-                self._date_to_text(candidate.snapshot_as_of),
-                self._date_to_text(candidate.coverage_from),
-                self._date_to_text(candidate.coverage_to),
-                candidate.retrieved_at_utc.isoformat(),
-                candidate.file_sha256,
-                candidate.dataset_kind.value,
-                candidate.market_scope,
-                candidate.product_scope,
-                candidate.release_kind.value,
-                candidate.completeness_status.value,
-                candidate.verification_method,
-                candidate.record_count,
-                candidate.expected_record_count,
-                candidate.base_release_id,
-                candidate.supersedes_release_id,
-            ),
-        )
+        self._ensure_sha_format_consistency(candidate)
+        try:
+            cursor = self._connection.execute(
+                """INSERT INTO data_releases
+                   (source, document_id, version, official_url, published_on,
+                    effective_from, effective_to, snapshot_as_of, coverage_from,
+                    coverage_to, retrieved_at_utc, file_sha256, dataset_kind,
+                    market_scope, product_scope, release_kind,
+                    completeness_status, verification_method, record_count,
+                    expected_record_count, base_release_id,
+                    supersedes_release_id, format_id, format_version)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                           ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    candidate.source,
+                    candidate.document_id,
+                    candidate.version,
+                    candidate.official_url,
+                    self._date_to_text(candidate.published_on),
+                    self._date_to_text(candidate.effective_from),
+                    self._date_to_text(candidate.effective_to),
+                    self._date_to_text(candidate.snapshot_as_of),
+                    self._date_to_text(candidate.coverage_from),
+                    self._date_to_text(candidate.coverage_to),
+                    candidate.retrieved_at_utc.isoformat(),
+                    candidate.file_sha256,
+                    candidate.dataset_kind.value,
+                    candidate.market_scope,
+                    candidate.product_scope,
+                    candidate.release_kind.value,
+                    candidate.completeness_status.value,
+                    candidate.verification_method,
+                    candidate.record_count,
+                    candidate.expected_record_count,
+                    candidate.base_release_id,
+                    candidate.supersedes_release_id,
+                    candidate.format_id,
+                    candidate.format_version,
+                ),
+            )
+        except sqlite3.IntegrityError as exc:
+            try:
+                self._ensure_sha_format_consistency(candidate)
+            except DataReleaseFormatConflictError as conflict:
+                raise conflict from exc
+            raise
         release_id = cursor.lastrowid
         if release_id is None:
             raise RuntimeError("Inserted data release has no database ID")
@@ -172,4 +191,24 @@ class DataReleaseRepository:
             expected_record_count=row["expected_record_count"],
             base_release_id=row["base_release_id"],
             supersedes_release_id=row["supersedes_release_id"],
+            format_id=row["format_id"],
+            format_version=row["format_version"],
         )
+
+    def _ensure_sha_format_consistency(
+        self, candidate: DataRelease
+    ) -> None:
+        rows = self._connection.execute(
+            """SELECT format_id, format_version
+               FROM data_releases WHERE file_sha256 = ?""",
+            (candidate.file_sha256,),
+        ).fetchall()
+        for row in rows:
+            if (
+                row["format_id"] != candidate.format_id
+                or row["format_version"] != candidate.format_version
+            ):
+                raise DataReleaseFormatConflictError(
+                    "This file SHA-256 is already associated with different "
+                    "format identification"
+                )

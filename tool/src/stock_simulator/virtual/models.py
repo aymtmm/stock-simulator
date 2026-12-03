@@ -594,6 +594,8 @@ class DataRelease:
     expected_record_count: int | None = None
     base_release_id: int | None = None
     supersedes_release_id: int | None = None
+    format_id: str | None = None
+    format_version: str | None = None
 
     def __post_init__(self) -> None:
         _positive_id(self.release_id, "release_id")
@@ -607,6 +609,12 @@ class DataRelease:
             _text(getattr(self, field_name), field_name)
         _optional_text(self.version, "version")
         _optional_text(self.verification_method, "verification_method")
+        _optional_text(self.format_id, "format_id")
+        _optional_text(self.format_version, "format_version")
+        if (self.format_id is None) != (self.format_version is None):
+            raise ValueError(
+                "format_id and format_version must be specified together"
+            )
 
         for field_name in (
             "published_on",

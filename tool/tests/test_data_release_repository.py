@@ -4,7 +4,10 @@ import sqlite3
 import pytest
 
 from stock_simulator.db import connect
-from stock_simulator.virtual.data_release_repository import DataReleaseRepository
+from stock_simulator.virtual.data_release_repository import (
+    DataReleaseFormatConflictError,
+    DataReleaseRepository,
+)
 from stock_simulator.virtual.models import (
     DataRelease,
     DataReleaseCompletenessStatus,
@@ -41,6 +44,8 @@ def release_values(**overrides):
         "expected_record_count": None,
         "base_release_id": None,
         "supersedes_release_id": None,
+        "format_id": None,
+        "format_version": None,
     }
     values.update(overrides)
     return values
@@ -78,6 +83,8 @@ def test_insert_and_get_round_trip_all_fields(connection):
         expected_record_count=500,
         base_release_id=parent.release_id,
         supersedes_release_id=parent.release_id,
+        format_id=" jpx-membership-csv ",
+        format_version="1 ",
     )
 
     saved = repository.insert(**values)
@@ -96,6 +103,8 @@ def test_insert_and_get_round_trip_all_fields(connection):
     assert stored["published_on"] == "2026-11-28"
     assert stored["retrieved_at_utc"] == "2026-11-29T03:30:00+00:00"
     assert stored["dataset_kind"] == "TOPIX500_MEMBERSHIP"
+    assert saved.format_id == " jpx-membership-csv "
+    assert saved.format_version == "1 "
 
 
 def test_insert_and_get_round_trip_all_nullable_fields_as_null(connection):
@@ -104,6 +113,8 @@ def test_insert_and_get_round_trip_all_nullable_fields_as_null(connection):
     saved = repository.insert(**release_values())
 
     assert saved.version is None
+    assert saved.format_id is None
+    assert saved.format_version is None
     assert saved.published_on is None
     assert saved.effective_from is None
     assert saved.effective_to is None
@@ -161,6 +172,88 @@ def test_duplicate_natural_key_raises_integrity_error(connection):
         repository.insert(**release_values())
 
 
+def test_same_sha_with_different_format_metadata_is_rejected(connection):
+    repository = DataReleaseRepository(connection)
+    original = repository.insert(
+        **release_values(format_id="membership-csv", format_version="1")
+    )
+
+    with pytest.raises(DataReleaseFormatConflictError, match="different format"):
+        repository.insert(
+            **release_values(
+                document_id="release-2",
+                format_id="membership-xlsx",
+                format_version="2",
+            )
+        )
+
+    assert connection.execute(
+        "SELECT COUNT(*) FROM data_releases"
+    ).fetchone()[0] == 1
+    assert repository.get_by_id(original.release_id) == original
+
+
+def test_same_sha_unknown_format_cannot_be_replaced_with_known_format(connection):
+    repository = DataReleaseRepository(connection)
+    original = repository.insert(**release_values())
+
+    with pytest.raises(DataReleaseFormatConflictError, match="different format"):
+        repository.insert(
+            **release_values(
+                document_id="release-2",
+                format_id="membership-csv",
+                format_version="1",
+            )
+        )
+
+    assert repository.get_by_id(original.release_id) == original
+    assert connection.execute(
+        "SELECT COUNT(*) FROM data_releases"
+    ).fetchone()[0] == 1
+
+
+@pytest.mark.parametrize(
+    ("format_id", "format_version"),
+    [
+        (None, "1"),
+        ("membership-csv", None),
+        ("", "1"),
+        ("membership-csv", ""),
+        ("\t", "1"),
+        ("membership-csv", "\n"),
+    ],
+)
+def test_database_rejects_invalid_format_metadata(
+    connection, format_id, format_version
+):
+    with pytest.raises(sqlite3.IntegrityError):
+        connection.execute(
+            """INSERT INTO data_releases
+               (source, document_id, official_url, retrieved_at_utc,
+                file_sha256, dataset_kind, market_scope, product_scope,
+                release_kind, completeness_status, format_id, format_version)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                "JPX",
+                "invalid-format",
+                "https://example.test/release",
+                TIMESTAMP.isoformat(),
+                "b" * 64,
+                "COMMON_STOCK_UNIVERSE",
+                "TSE_ALL_MARKETS",
+                "DOMESTIC_COMMON_STOCK",
+                "COMPLETE_SNAPSHOT",
+                "UNVERIFIED",
+                format_id,
+                format_version,
+            ),
+        )
+
+    assert connection.execute(
+        "SELECT COUNT(*) FROM data_releases"
+    ).fetchone()[0] == 0
+
+
 @pytest.mark.parametrize("foreign_key", ["base_release_id", "supersedes_release_id"])
 def test_invalid_release_foreign_keys_raise_integrity_error(
     connection, foreign_key
@@ -189,6 +282,12 @@ def test_self_reference_is_rejected_by_database(connection):
         {"completeness_status": "COMPLETE"},
         {"retrieved_at_utc": datetime(2026, 11, 29, 12, 30)},
         {"file_sha256": "not-a-hash"},
+        {"format_id": "membership-csv"},
+        {"format_version": "1"},
+        {"format_id": "", "format_version": "1"},
+        {"format_id": " ", "format_version": "1"},
+        {"format_id": "membership-csv", "format_version": ""},
+        {"format_id": "membership-csv", "format_version": "  "},
     ],
 )
 def test_invalid_model_input_is_rejected_before_insert(connection, override):
