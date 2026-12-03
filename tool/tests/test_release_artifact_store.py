@@ -16,6 +16,7 @@ from stock_simulator.virtual.release_artifact_store import (
     ArtifactNotFoundError,
     ArtifactPathError,
     ArtifactSourceError,
+    ArtifactStoreIOError,
     InvalidArtifactHashError,
     ReleaseArtifactStore,
 )
@@ -116,6 +117,110 @@ def test_import_rejects_expected_hash_mismatch_without_persisting_file(
 
     assert not list((tmp_path / "artifacts").rglob(".artifact-*"))
     assert not list((tmp_path / "artifacts").rglob("?" * 64))
+
+
+def test_hash_mismatch_remains_primary_when_temp_cleanup_fails(
+    tmp_path, monkeypatch, caplog
+):
+    source = tmp_path / "source.csv"
+    source.write_bytes(b"content")
+    store = ReleaseArtifactStore(tmp_path / "artifacts")
+    original_unlink = Path.unlink
+
+    def fail_temp_unlink(path, *args, **kwargs):
+        if path.name.startswith(".artifact-"):
+            raise PermissionError("temporary file is locked")
+        return original_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_temp_unlink)
+
+    with pytest.raises(ArtifactIntegrityError, match="does not match"):
+        store.import_file(source, expected_sha256="a" * 64)
+
+    assert "Could not remove temporary artifact" in caplog.text
+    assert not list((tmp_path / "artifacts").rglob("?" * 64))
+
+
+def test_successful_save_reports_temp_cleanup_failure(tmp_path, monkeypatch):
+    source = tmp_path / "source.csv"
+    content = b"content"
+    source.write_bytes(content)
+    store = ReleaseArtifactStore(tmp_path / "artifacts")
+    original_unlink = Path.unlink
+
+    def fail_temp_unlink(path, *args, **kwargs):
+        if path.name.startswith(".artifact-"):
+            raise PermissionError("temporary file is locked")
+        return original_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_temp_unlink)
+
+    with pytest.raises(
+        ArtifactStoreIOError,
+        match="operation completed, but cleanup failed",
+    ):
+        store.import_file(source)
+
+    digest = hashlib.sha256(content).hexdigest()
+    artifact_path = (
+        tmp_path / "artifacts" / "sha256" / digest[:2] / digest
+    )
+    assert artifact_path.read_bytes() == content
+    assert list((tmp_path / "artifacts").rglob(".artifact-*"))
+
+
+def test_reuse_reports_temp_cleanup_failure_as_successful_operation(
+    tmp_path, monkeypatch
+):
+    source = tmp_path / "source.csv"
+    source.write_bytes(b"content")
+    store = ReleaseArtifactStore(tmp_path / "artifacts")
+    stored = store.import_file(source)
+    original_unlink = Path.unlink
+
+    def fail_temp_unlink(path, *args, **kwargs):
+        if path.name.startswith(".artifact-"):
+            raise PermissionError("temporary file is locked")
+        return original_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_temp_unlink)
+
+    with pytest.raises(
+        ArtifactStoreIOError,
+        match="operation completed, but cleanup failed",
+    ):
+        store.import_file(source)
+
+    assert stored.path.read_bytes() == b"content"
+
+
+def test_fd_is_closed_when_binary_stream_creation_fails(
+    tmp_path, monkeypatch
+):
+    source = tmp_path / "source.csv"
+    source.write_bytes(b"content")
+    descriptors = []
+    closed_descriptors = []
+    original_close = os.close
+
+    def fail_fdopen(descriptor, *_args, **_kwargs):
+        descriptors.append(descriptor)
+        raise OSError("fdopen failed")
+
+    def track_close(descriptor):
+        closed_descriptors.append(descriptor)
+        return original_close(descriptor)
+
+    monkeypatch.setattr(artifact_store_module.os, "fdopen", fail_fdopen)
+    monkeypatch.setattr(artifact_store_module.os, "close", track_close)
+
+    with pytest.raises(ArtifactStoreIOError, match="fdopen failed"):
+        ReleaseArtifactStore(tmp_path / "artifacts").import_file(source)
+
+    assert closed_descriptors == descriptors
+    with pytest.raises(OSError):
+        os.fstat(descriptors[0])
+    assert not list((tmp_path / "artifacts").rglob(".artifact-*"))
 
 
 def test_open_by_sha256_rejects_missing_artifact(tmp_path):

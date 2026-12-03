@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import logging
 import os
 from pathlib import Path
 import re
@@ -14,6 +15,7 @@ from .models import DataRelease
 
 _CHUNK_SIZE = 1024 * 1024
 _SHA256_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
+_LOGGER = logging.getLogger(__name__)
 
 
 class ReleaseArtifactStoreError(Exception):
@@ -77,6 +79,7 @@ class ReleaseArtifactStore:
 
         temporary_path: Path | None = None
         descriptor: int | None = None
+        operation_exception: BaseException | None = None
         try:
             with source_stream:
                 sha_directory = self._ensure_sha_directory()
@@ -136,25 +139,57 @@ class ReleaseArtifactStore:
                     size_bytes=stored_size,
                     reused=False,
                 )
-        except ReleaseArtifactStoreError:
+        except ReleaseArtifactStoreError as exc:
+            operation_exception = exc
             raise
         except OSError as exc:
-            raise ArtifactStoreIOError(
+            operation_exception = ArtifactStoreIOError(
                 f"Artifact storage operation failed: {exc}"
-            ) from exc
+            )
+            raise operation_exception from exc
+        except BaseException as exc:
+            operation_exception = exc
+            raise
         finally:
+            cleanup_errors: list[tuple[str, OSError]] = []
             if descriptor is not None:
-                os.close(descriptor)
+                try:
+                    os.close(descriptor)
+                except OSError as exc:
+                    cleanup_errors.append(
+                        (f"Could not close temporary file descriptor {descriptor}", exc)
+                    )
             if temporary_path is not None:
                 try:
                     temporary_path.unlink()
                 except FileNotFoundError:
                     pass
                 except OSError as exc:
+                    cleanup_errors.append(
+                        (f"Could not remove temporary artifact {temporary_path}", exc)
+                    )
+
+            if cleanup_errors:
+                details = "; ".join(
+                    f"{message}: {error}"
+                    for message, error in cleanup_errors
+                )
+                if operation_exception is None:
                     raise ArtifactStoreIOError(
-                        f"Could not remove temporary artifact "
-                        f"{temporary_path}: {exc}"
-                    ) from exc
+                        "Artifact operation completed, but cleanup failed; "
+                        f"the artifact may already be stored: {details}"
+                    ) from cleanup_errors[0][1]
+                for message, error in cleanup_errors:
+                    _LOGGER.warning(
+                        "%s while preserving the original %s",
+                        message,
+                        type(operation_exception).__name__,
+                        exc_info=(
+                            type(error),
+                            error,
+                            error.__traceback__,
+                        ),
+                    )
 
     def open_verified(self, release: DataRelease) -> BinaryIO:
         if not isinstance(release, DataRelease):

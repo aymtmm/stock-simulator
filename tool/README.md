@@ -151,7 +151,11 @@ path. `open_verified` verifies the stored bytes against the `DataRelease`
 hash before returning a binary stream; callers should close it with a context
 manager. The store does not create or update a `DataRelease`, change its
 completeness status, or parse the file. The default root is relative to the
-current working directory, consistent with the CLI database path.
+current working directory, consistent with the CLI database path. If cleanup
+of a temporary file fails after storage succeeds, `import_file` raises
+`ArtifactStoreIOError`; the content-addressed artifact may already exist, and
+the operation can be safely retried. Cleanup failures during another exception
+are logged without replacing the original exception.
 
 Tables:
 
